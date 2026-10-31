@@ -7,7 +7,7 @@ import tempfile
 import threading
 import unittest
 from datetime import datetime, timedelta, timezone
-from unittest.mock import ANY, patch
+from unittest.mock import ANY, Mock, patch
 from argparse import ArgumentTypeError
 
 from app import (
@@ -31,7 +31,9 @@ from crypto_oi_monitor.trade_dispatch import (
     TradeSignalDispatchResult,
     TradeSignalState,
 )
-from crypto_oi_monitor.trading import LONG
+from crypto_oi_monitor.notifier import WeComNotifier
+from crypto_oi_monitor.storage import SnapshotStore
+from crypto_oi_monitor.trading import LONG, Candle, FIFTEEN_MINUTES_MILLISECONDS
 
 
 class UsdAmountArgumentTests(unittest.TestCase):
@@ -124,7 +126,7 @@ class AppRefreshTests(unittest.TestCase):
                 (EXIT_LONG,), (), (exit_event,), ()
             ),
         ) as dispatch_mock, patch(
-            "app.dispatch_trade_condition_list"
+            "crypto_oi_monitor.trade_dispatch.dispatch_trade_condition_list"
         ) as dispatch_list_mock:
             snapshot = application.refresh()
 
@@ -273,9 +275,6 @@ class AppRefreshTests(unittest.TestCase):
         ) as dispatch_trade_signals_mock, patch(
             "app.scan_trade_conditions",
             return_value=TradeConditionScanResult((), ()),
-        ), patch(
-            "app.dispatch_trade_condition_list",
-            return_value="periodic",
         ):
             snapshot = application.refresh()
 
@@ -362,7 +361,7 @@ class AppRefreshTests(unittest.TestCase):
 
         with self.assertLogs("crypto_oi_monitor", level="WARNING") as logs, patch(
             "app.dispatch_trade_signals", return_value=dispatch_result
-        ), patch("app.dispatch_trade_condition_list") as dispatch_list_mock:
+        ), patch("crypto_oi_monitor.trade_dispatch.dispatch_trade_condition_list") as dispatch_list_mock:
             snapshot = application.refresh()
 
         self.assertEqual(snapshot["notification"]["status"], "partial")
@@ -487,9 +486,7 @@ class AppRefreshTests(unittest.TestCase):
         )
         dispatch_result = TradeSignalDispatchResult(("long",), (), (detail,), (scan,))
 
-        with patch("app.dispatch_trade_signals", return_value=dispatch_result), patch(
-            "app.dispatch_trade_condition_list", return_value="updated"
-        ):
+        with patch("app.dispatch_trade_signals", return_value=dispatch_result):
             snapshot = application.refresh()
 
         self.assertEqual(
@@ -514,33 +511,121 @@ class AppRefreshTests(unittest.TestCase):
         self.assertEqual(summary["settings"]["binance_min_turnover_usd"], 8_000_000)
         self.assertNotIn("settings", application._latest)
 
-    def test_pushes_condition_list_after_a_complete_condition_scan(self) -> None:
-        application = new_application()
-        application.coordinator = FakeCoordinator()
-        application.store = FakeStore()
-        application.notifier = object()
-        application.trade_kline_loader = object()
-        application._lock = threading.Lock()
-        scan = TradeConditionScan(
-            status="can_long",
-            canonical_symbol="BULLA",
-            candle_close_time=1_722_269_700_000,
-            rsi=42.5,
-            close=0.00001234,
-            ema200=0.00001111,
-            oi_to_market_cap=1.2,
-        )
-        dispatch_result = TradeSignalDispatchResult((), (), (), (scan,))
+    def test_condition_scans_do_not_send_wecom_lists_on_startup_or_after_an_hour(self) -> None:
+        now = datetime(2026, 8, 7, 0, 15, tzinfo=timezone.utc)
+        for status in (None, "can_long", "stop_long", "exit_long"):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as temp_dir:
+                application = new_application()
+                application.coordinator = FakeCoordinator()
+                application.store = SnapshotStore(Path(temp_dir) / "monitor.db")
+                client = Mock()
+                client.post_json.return_value = {"errcode": 0}
+                application.notifier = WeComNotifier(
+                    "https://wecom.example/webhook", client
+                )
+                application.trade_kline_loader = object()
+                application._lock = threading.Lock()
+                scans = () if status is None else (
+                    TradeConditionScan(status, "BULLA", 1, 42.5, 101, 100, 1.2),
+                )
+                dispatch_result = TradeSignalDispatchResult((), (), (), scans)
 
-        with patch("app.dispatch_trade_signals", return_value=dispatch_result), patch(
-            "app.dispatch_trade_condition_list", return_value="updated"
-        ) as dispatch_list_mock:
-            snapshot = application.refresh()
+                with patch("app.dispatch_trade_signals", return_value=dispatch_result), patch(
+                    "app.datetime", wraps=datetime
+                ) as clock:
+                    clock.now.return_value = now
+                    first = application.refresh()["notification"].copy()
+                    clock.now.return_value = now + timedelta(hours=2)
+                    repeated = application.refresh()["notification"].copy()
 
-        self.assertEqual(snapshot["notification"]["trade_condition_list_event"], "updated")
-        dispatch_list_mock.assert_called_once_with(
-            (scan,), application.store, application.notifier, ANY
-        )
+                client.post_json.assert_not_called()
+                for notification in (first, repeated):
+                    self.assertEqual(notification["status"], "ok")
+                    self.assertIsNone(notification["trade_condition_list_event"])
+                    self.assertEqual(
+                        notification["trade_condition_scans"],
+                        [scan.as_dict() for scan in scans],
+                    )
+
+    def test_refresh_sends_only_entry_and_exit_signals_once(self) -> None:
+        for initial_status, entry_event in ((None, LONG), (NO_ADD, "resume_long")):
+            with (
+                self.subTest(initial_status=initial_status),
+                tempfile.TemporaryDirectory() as temp_dir,
+            ):
+                closes = (
+                    [100] * 950
+                    + [100 + (index % 2) * 2 for index in range(45)]
+                    + [97, 98, 102, 102, 100, 100.5]
+                )
+                candles = [
+                    Candle(
+                        (index + 1) * FIFTEEN_MINUTES_MILLISECONDS - 1,
+                        close + 1, close - 1, close,
+                        201 if index == len(closes) - 1 else 100,
+                    )
+                    for index, close in enumerate(closes)
+                ]
+                application = new_application()
+                application.coordinator = FakeCoordinator({
+                    "complete": True,
+                    "comparisons": [{
+                        "canonical_symbol": "PEPE",
+                        "total_oi_usd": 100,
+                        "oi_to_market_cap": 1.2,
+                        "funding_rate": -0.0001,
+                        "contracts": [{"venue": "Binance", "symbol": "PEPEUSDT"}],
+                    }],
+                })
+                application.store = SnapshotStore(Path(temp_dir) / "monitor.db")
+                application.store.save_snapshot({
+                    "complete": True,
+                    "captured_at": "2026-08-07T00:00:00+00:00",
+                    "comparisons": [{"canonical_symbol": "PEPE", "total_oi_usd": 90}],
+                })
+                if initial_status is not None:
+                    application.store.set_trade_signal_state(
+                        "PEPE", TradeSignalState(
+                            status=initial_status,
+                            entry_price=100,
+                            stop_loss=90,
+                            entry_atr=2,
+                            highest_close=100.5,
+                            last_processed_candle_close_time=candles[-1].close_time,
+                            binance_symbol="PEPEUSDT",
+                        )
+                    )
+                client = Mock()
+                client.post_json.return_value = {"errcode": 0}
+                application.notifier = WeComNotifier(
+                    "https://wecom.example/webhook", client
+                )
+                application.trade_kline_loader = lambda _: candles
+                application._lock = threading.Lock()
+
+                entered = application.refresh()["notification"]["trade_signal_events"]
+                repeated_entry = application.refresh()["notification"]["trade_signal_events"]
+                candles.append(Candle(
+                    candles[-1].close_time + FIFTEEN_MINUTES_MILLISECONDS,
+                    98.5, 96.5, 97.5, 100,
+                ))
+                exited = application.refresh()["notification"]["trade_signal_events"]
+                repeated_exit = application.refresh()["notification"]["trade_signal_events"]
+
+                self.assertEqual(entered, [entry_event])
+                self.assertEqual(repeated_entry, [])
+                self.assertEqual(exited, [EXIT_LONG])
+                self.assertEqual(repeated_exit, [])
+                messages = [
+                    call.args[1]["text"]["content"]
+                    for call in client.post_json.call_args_list
+                ]
+                self.assertEqual(len(messages), 2)
+                self.assertIn(
+                    "交易信号：恢复做多" if initial_status else "交易信号：做多",
+                    messages[0],
+                )
+                self.assertIn("交易信号：必须退出", messages[1])
 
     def test_registers_bingx_and_lighter_oi_loaders(self) -> None:
         with patch.dict(os.environ, {"COINMARKETCAP_API_KEY": "test-key"}), patch(

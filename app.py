@@ -46,7 +46,6 @@ from crypto_oi_monitor.trade_dispatch import (
     NO_ADD,
     REENTRY_COOLDOWN,
     TradeConditionScanResult,
-    dispatch_trade_condition_list,
     dispatch_trade_signals,
     scan_trade_conditions,
 )
@@ -368,7 +367,7 @@ class MonitorApplication:
                             ],
                             "trade_condition_list_status": "suppressed",
                             "message": (
-                                "数据源不完整：已暂停新开仓和交易条件列表推送；"
+                                "数据源不完整：已暂停新开仓；"
                                 "仍对已有交易状态执行 Binance 15m 风控。"
                             ),
                         }
@@ -403,39 +402,17 @@ class MonitorApplication:
                             ),
                         }
                     else:
-                        try:
-                            condition_list_event = dispatch_trade_condition_list(
-                                trade_result.scans,
-                                self.store,
-                                self.notifier,
-                                datetime.now(timezone.utc),
-                            )
-                        except Exception as error:
-                            LOGGER.exception("交易条件列表推送失败")
-                            snapshot["notification"] = {
-                                "status": "partial",
-                                "trade_signal_events": list(trade_result.events),
-                                "trade_signal_details": [
-                                    detail.as_dict() for detail in trade_result.details
-                                ],
-                                "trade_condition_scans": [
-                                    scan.as_dict() for scan in trade_result.scans
-                                ],
-                                "trade_condition_list_status": "error",
-                                "message": f"交易条件列表失败：{type(error).__name__}: {error}",
-                            }
-                        else:
-                            snapshot["notification"] = {
-                                "status": "ok",
-                                "trade_signal_events": list(trade_result.events),
-                                "trade_signal_details": [
-                                    detail.as_dict() for detail in trade_result.details
-                                ],
-                                "trade_condition_scans": [
-                                    scan.as_dict() for scan in trade_result.scans
-                                ],
-                                "trade_condition_list_event": condition_list_event,
-                            }
+                        snapshot["notification"] = {
+                            "status": "ok",
+                            "trade_signal_events": list(trade_result.events),
+                            "trade_signal_details": [
+                                detail.as_dict() for detail in trade_result.details
+                            ],
+                            "trade_condition_scans": [
+                                scan.as_dict() for scan in trade_result.scans
+                            ],
+                            "trade_condition_list_event": None,
+                        }
             self.store.save_snapshot(snapshot)
             self._latest = snapshot
             return snapshot
