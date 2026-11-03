@@ -3,7 +3,6 @@ from __future__ import annotations
 from typing import Any, Protocol
 
 from .alerts import ENTERED_HIGH_RISK, RECOVERED
-from .domain import TRADE_ENTRY_OI_TO_MARKET_CAP_RATIO
 from .trade_dispatch import RESUME_LONG, TradeSignalState
 from .trading import LONG, TradeIndicators, TradeSetup
 
@@ -119,43 +118,19 @@ def _trade_message(
         resume_warning = ""
     elif event_type == RESUME_LONG:
         title = "【交易信号：恢复做多】"
-        resume_warning = (
-            "恢复说明：仅适用于已经平仓后的重新开仓，不作为亏损仓位补仓依据。\n"
-        )
+        resume_warning = "恢复说明：仅限平仓后重新开仓。\n"
     else:
         raise ValueError(f"Unsupported trade signal event: {event_type}")
     return (
         f"{title}\n"
-        f"币种：{comparison['canonical_symbol']}\n"
-        f"周期：15m（已收盘）\n"
+        f"币种：{comparison['canonical_symbol']}｜15m（已收盘）\n"
         f"参考入场：{signal.entry_price:.8f}\n"
-        f"止损：{signal.stop_loss:.8f}（2 × ATR(14)）\n"
+        f"止损：{signal.stop_loss:.8f}\n"
         f"{resume_warning}"
-        f"做多条件：OI / 市值 > {TRADE_ENTRY_OI_TO_MARKET_CAP_RATIO * 100:.0f}%；"
-        "最近3根已收盘 15m K 线内上穿 EMA200、当前仍在其上方且 EMA200 向上；"
-        "价格校正后的聚合 OI 较15分钟前增加；"
-        "15m USDT 成交额突破前20根均量的2倍；"
-        "RSI(14) 回升；Binance 最新资金费率 < 0\n"
-        "风险规则：亏损不补仓；触及止损或 EMA 结构退出条件时必须退出。\n"
-        f"杠杆参考：2-3倍\n"
-        f"Binance 最新资金费率：{comparison['funding_rate'] * 100:.6f}%\n"
-        f"RSI(14)：{signal.previous_rsi:.2f} → {signal.rsi:.2f}\n"
-        f"上一根收盘价：{signal.previous_close:.8f}\n"
-        f"上一根 EMA200：{signal.previous_ema200:.8f}\n"
-        f"当前收盘价：{signal.entry_price:.8f}\n"
-        f"当前 EMA200：{signal.ema200:.8f}\n"
-        f"5根前 EMA200：{signal.ema200_slope_reference:.8f}\n"
-        f"上一根15m成交额：{signal.previous_quote_volume:,.2f} USD\n"
-        f"当前15m成交额：{signal.quote_volume:,.2f} USD\n"
-        f"前20根15m平均成交额：{signal.average_quote_volume:,.2f} USD\n"
-        f"15分钟前聚合 OI：{previous_aggregate_oi_usd:,.2f} USD\n"
-        f"当前聚合 OI：{comparison['total_oi_usd']:,.2f} USD\n"
-        "15分钟前价格校正 OI 指数："
-        f"{previous_aggregate_oi_usd / signal.previous_close:.8f}\n"
-        "当前价格校正 OI 指数："
-        f"{comparison['total_oi_usd'] / signal.entry_price:.8f}\n"
-        f"ATR(14)：{signal.atr:.8f}\n"
-        f"OI / 市值：{comparison['oi_to_market_cap'] * 100:.2f}%"
+        f"资金费率：{comparison['funding_rate'] * 100:.6f}%｜"
+        f"OI / 市值：{comparison['oi_to_market_cap'] * 100:.2f}%\n"
+        "杠杆参考：2-3倍\n"
+        "风控：亏损不补仓；触及止损或收到退出信号时退出。"
     )
 
 
@@ -174,13 +149,6 @@ def _trade_condition_list_message(
     )
 
 
-def _oi_to_market_cap_line(comparison: dict[str, Any]) -> str:
-    ratio = comparison["oi_to_market_cap"]
-    if ratio is None:
-        return "OI / 市值：不可用（数据源不完整）"
-    return f"OI / 市值：{ratio * 100:.2f}%"
-
-
 def _exit_long_message(
     comparison: dict[str, Any],
     indicators: TradeIndicators,
@@ -192,15 +160,12 @@ def _exit_long_message(
         raise ValueError("Exit-long message requires entry and stop-loss prices")
     return (
         "【交易信号：必须退出】\n"
-        f"币种：{comparison['canonical_symbol']}\n"
-        "周期：15m（已收盘）\n"
-        f"参考入场：{state.entry_price:.8f}\n"
+        f"币种：{comparison['canonical_symbol']}｜15m（已收盘）\n"
+        f"收盘价：{indicators.close:.8f}｜"
         f"止损：{state.stop_loss:.8f}\n"
-        f"收盘价：{indicators.close:.8f}\n"
-        f"EMA200：{indicators.ema200:.8f}\n"
-        f"原因：{'；'.join(_reason_text(reason) for reason in reasons)}。请执行退出，不要补仓。\n"
-        f"重新开仓：等待 {cooldown_candles} 根 15m K 线，并重新满足完整做多条件。\n"
-        + _oi_to_market_cap_line(comparison)
+        f"原因：{'；'.join(_reason_text(reason) for reason in reasons)}。\n"
+        "操作：退出，不要补仓。\n"
+        f"重新开仓：等待 {cooldown_candles} 根 15m K 线，并重新满足做多条件。"
     )
 
 

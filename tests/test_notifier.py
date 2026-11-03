@@ -153,34 +153,20 @@ class WeComNotifierTests(unittest.TestCase):
         content = payload["text"]["content"]
         self.assertEqual(payload["msgtype"], "text")
         self.assertIn("交易信号：做多", content)
-        self.assertIn("PEPE", content)
+        self.assertIn("币种：PEPE｜15m（已收盘）", content)
         self.assertIn("参考入场：246.00000000", content)
         self.assertIn("止损：240.00000000", content)
-        self.assertIn("做多条件", content)
-        self.assertIn("OI / 市值 > 90%", content)
-        self.assertIn("最近3根已收盘 15m K 线内上穿 EMA200", content)
-        self.assertIn("前20根均量的2倍", content)
-        self.assertNotIn("不超过 200%", content)
-        self.assertIn("RSI(14) 回升", content)
-        self.assertIn("Binance 最新资金费率 < 0", content)
-        self.assertIn("Binance 最新资金费率：-0.012345%", content)
-        self.assertNotIn("RSI(14) 低于60", content)
-        self.assertNotIn("成交额较上一根增加", content)
-        self.assertIn("5根前 EMA200：228.00000000", content)
-        self.assertIn("前20根15m平均成交额：900,000.00 USD", content)
-        self.assertIn("15分钟前聚合 OI：110.00 USD", content)
-        self.assertIn("当前聚合 OI：120.00 USD", content)
-        self.assertIn("15分钟前价格校正 OI 指数：0.48245614", content)
-        self.assertIn("当前价格校正 OI 指数：0.48780488", content)
-        self.assertIn("上一根收盘价：228.00000000", content)
-        self.assertIn("当前收盘价：246.00000000", content)
-        self.assertIn("上一根15m成交额：1,000,000.00 USD", content)
-        self.assertIn("当前15m成交额：1,200,000.00 USD", content)
-        self.assertNotIn("1h", content)
-        self.assertNotIn("0.25", content)
+        self.assertIn("资金费率：-0.012345%｜OI / 市值：120.00%", content)
         self.assertIn("亏损不补仓", content)
+        self.assertIn("触及止损或收到退出信号时退出", content)
         self.assertIn("杠杆参考：2-3倍", content)
-        self.assertIn("OI / 市值：120.00%", content)
+        self.assertEqual(len(content.splitlines()), 7)
+        self.assertNotIn("做多条件", content)
+        self.assertNotIn("RSI", content)
+        self.assertNotIn("EMA200", content)
+        self.assertNotIn("ATR", content)
+        self.assertNotIn("成交额", content)
+        self.assertNotIn("聚合 OI", content)
         self.assertNotIn("<font", content)
         self.assertNotIn("**", content)
 
@@ -218,9 +204,10 @@ class WeComNotifierTests(unittest.TestCase):
 
         content = client.sent[0][1]["text"]["content"]
         self.assertIn("交易信号：恢复做多", content)
-        self.assertIn("Binance 最新资金费率：-0.012345%", content)
-        self.assertIn("仅适用于已经平仓后的重新开仓", content)
-        self.assertIn("不作为亏损仓位补仓依据", content)
+        self.assertIn("资金费率：-0.012345%", content)
+        self.assertIn("仅限平仓后重新开仓", content)
+        self.assertIn("亏损不补仓", content)
+        self.assertEqual(len(content.splitlines()), 8)
 
     def test_sends_must_exit_message_with_stop_and_cooldown(self) -> None:
         client = RecordingClient()
@@ -230,15 +217,25 @@ class WeComNotifierTests(unittest.TestCase):
             {"canonical_symbol": "PEPE", "oi_to_market_cap": 1.2},
             _indicators(40, 97, 100),
             TradeSignalState("long", 100, 98, None, 1, 100),
-            ("atr_stop_loss",),
+            ("atr_stop_loss", "close_below_ema200_exit_buffer"),
             6,
         )
 
         content = client.sent[0][1]["text"]["content"]
         self.assertIn("交易信号：必须退出", content)
-        self.assertIn("止损：98.00000000", content)
-        self.assertIn("请执行退出，不要补仓", content)
+        self.assertIn("币种：PEPE｜15m（已收盘）", content)
+        self.assertIn("收盘价：97.00000000｜止损：98.00000000", content)
+        self.assertIn(
+            "原因：已触及 2 × ATR 止损；15m 收盘价低于 EMA200 − 0.5 × ATR。",
+            content,
+        )
+        self.assertIn("操作：退出，不要补仓", content)
         self.assertIn("等待 6 根 15m K 线", content)
+        self.assertIn("并重新满足做多条件", content)
+        self.assertEqual(len(content.splitlines()), 6)
+        self.assertNotIn("参考入场", content)
+        self.assertNotIn("EMA200：", content)
+        self.assertNotIn("OI / 市值", content)
 
     def test_sends_must_exit_when_market_cap_is_temporarily_unavailable(self) -> None:
         client = RecordingClient()
@@ -253,10 +250,10 @@ class WeComNotifierTests(unittest.TestCase):
         )
 
         content = client.sent[0][1]["text"]["content"]
-        self.assertIn(
-            "OI / \u5e02\u503c\uff1a\u4e0d\u53ef\u7528\uff08\u6570\u636e\u6e90\u4e0d\u5b8c\u6574\uff09",
-            content,
-        )
+        self.assertIn("交易信号：必须退出", content)
+        self.assertIn("收盘价：97.00000000｜止损：98.00000000", content)
+        self.assertIn("原因：已触及 2 × ATR 止损。", content)
+        self.assertNotIn("OI / 市值", content)
 
     def test_rejects_short_trade_signals(self) -> None:
         notifier = WeComNotifier("https://wecom.example/webhook", RecordingClient())
