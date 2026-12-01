@@ -56,6 +56,9 @@ class SnapshotStore:
                 """
             )
             connection.execute(
+                "CREATE INDEX IF NOT EXISTS snapshots_captured_at ON snapshots(captured_at)"
+            )
+            connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS alert_states (
                     canonical_symbol TEXT PRIMARY KEY,
@@ -215,19 +218,23 @@ class SnapshotStore:
         cutoff = datetime.fromisoformat(captured_at) - timedelta(
             days=self.retention_days
         )
-        latest_id = connection.execute(
-            "SELECT id FROM snapshots ORDER BY id DESC LIMIT 1"
-        ).fetchone()[0]
-        expired_ids = [
-            row[0]
-            for row in connection.execute("SELECT id, captured_at FROM snapshots")
-            if row[0] != latest_id and datetime.fromisoformat(row[1]) < cutoff
-        ]
-        if not expired_ids:
-            return 0
-        placeholders = ", ".join("?" for _ in expired_ids)
-        return connection.execute(
-            f"DELETE FROM snapshots WHERE id IN ({placeholders})", expired_ids
+        utc_cutoff = cutoff if cutoff.tzinfo is None else cutoff.astimezone(timezone.utc)
+        # Bound the index scan by date, then compare exact times including legacy offsets.
+        upper_date = (utc_cutoff.date() + timedelta(days=2)).isoformat()
+        candidates = connection.execute(
+            """
+            SELECT id, captured_at FROM snapshots
+            WHERE captured_at < ? AND id != (SELECT MAX(id) FROM snapshots)
+            """,
+            (upper_date,),
+        ).fetchall()
+        expired_ids = (
+            (snapshot_id,)
+            for snapshot_id, timestamp in candidates
+            if datetime.fromisoformat(timestamp) < cutoff
+        )
+        return connection.executemany(
+            "DELETE FROM snapshots WHERE id = ?", expired_ids
         ).rowcount
 
     def _protect_disk_space(self) -> None:
@@ -260,9 +267,13 @@ class SnapshotStore:
             )
 
     def _compact_database(self) -> None:
-        database_size = self.database_path.stat().st_size
-        if shutil.disk_usage(self.database_path).free < database_size:
-            LOGGER.error("可用磁盘空间不足，无法收缩监控数据库")
+        required_free_bytes = 2 * self.database_path.stat().st_size
+        free_bytes = shutil.disk_usage(self.database_path).free
+        if free_bytes < required_free_bytes:
+            LOGGER.error(
+                "可用磁盘空间不足，无法收缩监控数据库：可用 %s 字节，需要 %s 字节",
+                free_bytes, required_free_bytes,
+            )
             return
         connection = self._connect()
         try:

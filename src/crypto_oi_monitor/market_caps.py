@@ -245,28 +245,16 @@ def _market_cap_lookup(
         if quote is None:
             unmapped.append(asset)
             continue
-        market_cap_usd = _usd_market_cap(quote)
-        if market_cap_usd is None or float(market_cap_usd) <= 0:
+        market_cap_usd = _usd_quote_value(quote, "market_cap")
+        if market_cap_usd is None or market_cap_usd <= 0:
             unmapped.append(asset)
             continue
-        market_caps[asset] = MarketCap(
-            market_cap_id, float(market_cap_usd)
-        )
+        market_caps[asset] = MarketCap(market_cap_id, market_cap_usd)
     return MarketCapLookup(
         market_caps,
         tuple(sorted(unmapped)),
         unmapped_candidates=unmapped_candidates,
     )
-
-
-def _usd_market_cap(quote: dict[str, Any]) -> Any:
-    quote_data = quote["quote"]
-    if isinstance(quote_data, list):
-        for conversion in quote_data:
-            if conversion["symbol"] == "USD":
-                return conversion["market_cap"]
-        raise KeyError("USD quote is missing")
-    return quote_data["USD"]["market_cap"]
 
 
 def _mapped_ids(
@@ -549,14 +537,15 @@ def _candidate_sort_key(candidate: MarketCapCandidate) -> tuple[str, float, str]
 
 
 def _usd_quote_value(quote: dict[str, Any], field: str) -> float | None:
-    quote_data = quote["quote"]
+    quote_data = quote.get("quote")
     if isinstance(quote_data, list):
         for conversion in quote_data:
-            if conversion["symbol"] == "USD":
+            if conversion.get("symbol") == "USD":
                 value = conversion.get(field)
                 return None if value is None else float(value)
         return None
-    value = quote_data["USD"].get(field)
+    usd_quote = None if quote_data is None else quote_data.get("USD")
+    value = None if usd_quote is None else usd_quote.get(field)
     return None if value is None else float(value)
 
 

@@ -24,6 +24,18 @@ from crypto_oi_monitor.sources import (
 
 
 class BinanceParserTests(unittest.TestCase):
+    def test_excludes_only_ambiguous_binance_asset(self) -> None:
+        rows = [("XUSDT", "X"), ("1000XUSDT", "1000X"), ("ETHUSDT", "ETH")]
+        exchange = {"symbols": [
+            {"symbol": symbol, "baseAsset": base, "quoteAsset": "USDT",
+             "status": "TRADING", "contractType": "PERPETUAL"}
+            for symbol, base in rows
+        ]}
+        tickers = [{"symbol": symbol, "quoteVolume": "10000000"} for symbol, _ in rows]
+        with self.assertLogs("crypto_oi_monitor.sources", level="WARNING"):
+            result = parse_binance_universe(exchange, tickers, 5_000_000)
+        self.assertEqual(set(result), {"ETH"})
+
     def test_rejects_non_finite_binance_ticker_values(self) -> None:
         exchange_info = {
             "symbols": [
@@ -105,6 +117,53 @@ class BinanceParserTests(unittest.TestCase):
 
 
 class VenueParserTests(unittest.TestCase):
+    def test_rejects_explicit_business_errors_even_when_data_is_empty(self) -> None:
+        cases = [
+            ("OKX", parse_okx_open_interest, ({"code": "50011", "data": []}, {"ETH"})),
+            ("Bybit", parse_bybit_open_interest, ({"retCode": 10006, "result": {"list": []}}, {"ETH"})),
+            ("KuCoin", parse_kucoin_open_interest, ({"code": "429000", "data": []}, {"ETH"})),
+            ("BingX", parse_bingx_open_interest, ({"code": 100410, "data": []}, {}, {"ETH"})),
+            ("Bitget", parse_bitget_open_interest, (
+                {"data": {"list": []}}, {"code": "429", "data": []}, {"data": []}, {"ETH"},
+            )),
+            ("MEXC", parse_mexc_open_interest, (
+                {"success": True, "code": 0, "data": []},
+                {"success": False, "code": 0, "data": []}, {"ETH"},
+            )),
+            ("MEXC", parse_mexc_open_interest, (
+                {"success": True, "code": 429, "data": []}, {"data": []}, {"ETH"},
+            )),
+        ]
+        for venue, parser, args in cases:
+            with self.subTest(venue=venue, payload=args[0]), self.assertRaisesRegex(ValueError, venue):
+                parser(*args)
+        self.assertEqual(parse_okx_open_interest({"code": "0", "data": []}, {"ETH"}), [])
+
+    def test_skips_bitget_contract_with_a_missing_ticker(self) -> None:
+        oi = {"data": {"list": [
+            {"symbol": "ETHUSDT", "openInterest": "3"},
+            {"symbol": "BTCUSDT", "openInterest": "2"},
+        ]}}
+        contracts = {"data": [
+            {"symbol": "ETHUSDT", "baseCoin": "ETH"},
+            {"symbol": "BTCUSDT", "baseCoin": "BTC"},
+        ]}
+        with self.assertLogs("crypto_oi_monitor.sources", level="WARNING"):
+            result = parse_bitget_open_interest(
+                oi, {"data": [{"symbol": "BTCUSDT", "markPrice": "100"}]},
+                contracts, {"ETH", "BTC"},
+            )
+        self.assertEqual([(item.symbol, item.oi_usd) for item in result], [("BTCUSDT", 200)])
+
+    def test_skips_gate_contract_with_a_missing_multiplier(self) -> None:
+        tickers = [{"contract": symbol, "total_size": "5", "mark_price": "10"}
+                   for symbol in ("ETH_USDT", "BTC_USDT")]
+        with self.assertLogs("crypto_oi_monitor.sources", level="WARNING"):
+            result = parse_gate_open_interest(
+                tickers, [{"name": "BTC_USDT", "quanto_multiplier": "2"}], {"ETH", "BTC"},
+            )
+        self.assertEqual([(item.symbol, item.oi_usd) for item in result], [("BTC_USDT", 100)])
+
     def test_bingx_submits_a_full_batch_concurrently(self) -> None:
         self.assertEqual(MAX_BINGX_OI_WORKERS, BINGX_OI_BATCH_SIZE)
 

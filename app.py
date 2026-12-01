@@ -9,6 +9,7 @@ import math
 import mimetypes
 import os
 import re
+import signal
 import sys
 import threading
 from datetime import datetime, time, timedelta, timezone
@@ -49,7 +50,13 @@ from crypto_oi_monitor.trade_dispatch import (
     dispatch_trade_signals,
     scan_trade_conditions,
 )
-from crypto_oi_monitor.trading import LONG, fetch_binance_closed_candles
+from crypto_oi_monitor.trading import (
+    EMA_BREAKOUT_LOOKBACK,
+    FIFTEEN_MINUTES_MILLISECONDS,
+    LONG,
+    backfill_binance_closed_candles,
+    fetch_binance_closed_candles,
+)
 
 LOGGER = logging.getLogger("crypto_oi_monitor")
 BEIJING_TIMEZONE = timezone(timedelta(hours=8))
@@ -221,7 +228,10 @@ class MonitorApplication:
         self.trade_kline_loader = lambda symbol: fetch_binance_closed_candles(
             public_client, symbol
         )
-        webhook_url = os.environ.get("WECOM_ROBOT_WEBHOOK_URL")
+        self.trade_kline_backfill_loader = lambda symbol, candles, checkpoint: (
+            backfill_binance_closed_candles(public_client, symbol, candles, checkpoint)
+        )
+        webhook_url = os.environ.get("WECOM_ROBOT_WEBHOOK_URL", "").strip()
         self.notifier = (
             WeComNotifier(webhook_url, HttpJsonClient()) if webhook_url else None
         )
@@ -242,8 +252,23 @@ class MonitorApplication:
             }
             reference_snapshot = None
             trade_signal_states = self.store.list_trade_signal_states()
+            captured_at = datetime.fromisoformat(snapshot["captured_at"])
+            interval_ms = FIFTEEN_MINUTES_MILLISECONDS
+            latest_close = int(captured_at.timestamp() * 1000) // interval_ms * interval_ms - 1
+            # At a boundary Binance may still publish the previous candle set.
+            cooldown_cleanup_cutoff = latest_close - EMA_BREAKOUT_LOOKBACK * interval_ms
+            expired_cooldowns = [
+                symbol for symbol, state in trade_signal_states.items()
+                if state.status == REENTRY_COOLDOWN
+                and state.cooldown_until_candle_close_time is not None
+                and state.cooldown_until_candle_close_time <= cooldown_cleanup_cutoff
+            ]
+            for symbol in expired_cooldowns:
+                self.store.clear_trade_signal_state(symbol)
+                del trade_signal_states[symbol]
+            if expired_cooldowns:
+                LOGGER.info("已清理 %s 个结束且超出突破回看窗口的冷却状态", len(expired_cooldowns))
             if snapshot["complete"]:
-                captured_at = datetime.fromisoformat(snapshot["captured_at"])
                 reference_snapshot = self.store.load_complete_snapshot_near(
                     captured_at - timedelta(minutes=15), timedelta(minutes=5)
                 )
@@ -280,6 +305,7 @@ class MonitorApplication:
                     reference_snapshot,
                     self.trade_kline_loader,
                     active_trade_states,
+                    backfill_loader=self.trade_kline_backfill_loader,
                 )
                 for canonical_symbol, state in condition_scan_result.state_updates:
                     try:
@@ -302,6 +328,7 @@ class MonitorApplication:
                         self.trade_kline_loader,
                         self.store,
                         self.notifier,
+                        backfill_loader=self.trade_kline_backfill_loader,
                     )
                 except Exception as error:
                     LOGGER.exception("交易信号推送失败")
@@ -324,6 +351,7 @@ class MonitorApplication:
                         reference_snapshot,
                         self.trade_kline_loader,
                         fallback_active_trade_states,
+                        backfill_loader=self.trade_kline_backfill_loader,
                     )
                     for canonical_symbol, state in fallback_scan_result.state_updates:
                         try:
@@ -571,15 +599,22 @@ def next_refresh_schedule(
 
 
 def positive_refresh_seconds(value: str) -> int:
-    seconds = int(value)
-    if seconds <= 0:
-        raise argparse.ArgumentTypeError("refresh seconds must be greater than zero")
-    return seconds
+    return _integer_argument(value, "refresh seconds")
 
 
-def start_refresh_loop(application: MonitorApplication, interval_seconds: int) -> threading.Event:
-    stopped = threading.Event()
+def _integer_argument(value: str, label: str, minimum: int = 1) -> int:
+    try:
+        number = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"{label} must be an integer") from error
+    if number < minimum:
+        raise argparse.ArgumentTypeError(f"{label} must be at least {minimum}")
+    return number
 
+
+def start_refresh_loop(
+    application: MonitorApplication, interval_seconds: int, stopped: threading.Event
+) -> threading.Thread:
     def run() -> None:
         next_deadline = monotonic()
         while not stopped.is_set():
@@ -592,8 +627,37 @@ def start_refresh_loop(application: MonitorApplication, interval_seconds: int) -
             )
             stopped.wait(wait_seconds)
 
-    threading.Thread(target=run, name="market-data-refresh", daemon=True).start()
-    return stopped
+    worker = threading.Thread(target=run, name="market-data-refresh")
+    worker.start()
+    return worker
+
+
+def _serve_monitor(
+    server: ThreadingHTTPServer, application: MonitorApplication, interval_seconds: int
+) -> None:
+    stopped = threading.Event()
+    server.daemon_threads = False
+
+    def request_shutdown(_signum, _frame) -> None:
+        if stopped.is_set():
+            return
+        stopped.set()
+        # BaseServer.shutdown must run outside the serve_forever thread.
+        threading.Thread(target=server.shutdown, name="monitor-shutdown", daemon=True).start()
+
+    previous_handler = signal.signal(signal.SIGTERM, request_shutdown)
+    worker = None
+    try:
+        worker = start_refresh_loop(application, interval_seconds, stopped)
+        server.serve_forever()
+    finally:
+        stopped.set()
+        try:
+            server.server_close()
+        finally:
+            if worker is not None:
+                worker.join()
+            signal.signal(signal.SIGTERM, previous_handler)
 
 
 def main() -> None:
@@ -607,17 +671,17 @@ def main() -> None:
     )
     parser.add_argument(
         "--cmc-refresh-seconds",
-        type=positive_refresh_seconds,
+        type=lambda value: _integer_argument(value, "CMC refresh seconds"),
         default=os.environ.get("CMC_REFRESH_SECONDS", "600"),
     )
     parser.add_argument(
         "--snapshot-retention-days",
-        type=positive_refresh_seconds,
+        type=lambda value: _integer_argument(value, "snapshot retention days"),
         default=os.environ.get("SNAPSHOT_RETENTION_DAYS", "30"),
     )
     parser.add_argument(
         "--min-free-disk-gb",
-        type=positive_refresh_seconds,
+        type=lambda value: _integer_argument(value, "minimum free disk GB"),
         default=os.environ.get("MIN_FREE_DISK_GB", "2"),
     )
     parser.add_argument(
@@ -632,7 +696,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--log-backup-count",
-        type=positive_refresh_seconds,
+        type=lambda value: _integer_argument(value, "log backup count", minimum=0),
         default=os.environ.get("LOG_BACKUP_COUNT", "5"),
     )
     args = parser.parse_args()
@@ -644,18 +708,13 @@ def main() -> None:
         manual_refresh_min_interval_seconds=args.refresh_seconds,
         binance_min_turnover_usd=args.binance_min_turnover_usd,
     )
-    stopped = start_refresh_loop(application, args.refresh_seconds)
     handler = type(
         "ConfiguredMonitorHandler",
         (MonitorHandler,),
         {"application": application, "static_root": ROOT / "frontend" / "dist"},
     )
     server = ThreadingHTTPServer((args.host, args.port), handler)
-    try:
-        server.serve_forever()
-    finally:
-        stopped.set()
-        server.server_close()
+    _serve_monitor(server, application, args.refresh_seconds)
 
 
 if __name__ == "__main__":

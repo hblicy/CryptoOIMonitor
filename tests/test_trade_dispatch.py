@@ -424,6 +424,60 @@ class FundingRateTests(unittest.TestCase):
                 self.assertEqual(result.scans[0].as_dict().get("funding_rate"), rate)
                 self.assertEqual(result.details[0].as_dict().get("funding_rate"), rate)
 
+    def test_can_long_retains_prior_oi_in_both_scan_paths(self):
+        snapshot = self.snapshot(-0.001)
+        reference = _reference_snapshot(snapshot)
+        for state in (None, self.state("long"), self.state(NO_ADD)):
+            with self.subTest(state=state):
+                store = MemoryStore()
+                if state is not None:
+                    store.states["PEPE"] = state
+                read_only = _scan_trade_conditions(
+                    snapshot, reference, lambda _: self.candles, store.states,
+                )
+                dispatched = _dispatch_trade_signals(
+                    snapshot, reference, lambda _: self.candles, store, RecordingNotifier(),
+                )
+                for result in (read_only, dispatched):
+                    scan = result.scans[0]
+                    self.assertEqual(scan.status, CAN_LONG)
+                    self.assertEqual(scan.previous_aggregate_oi_usd, 90)
+                    self.assertAlmostEqual(scan.previous_adjusted_aggregate_oi, 90 / self.candles[-2].close)
+
+    def test_already_delivered_resume_does_not_reset_position_or_count_as_sent(self):
+        snapshot = self.snapshot(-0.001)
+        store = MemoryStore()
+        state = self.state(NO_ADD)
+        store.states["PEPE"] = state
+        store.delivered_notifications.add(f"trade:resume_long:PEPE:{self.candles[-1].close_time}")
+        notifier = RecordingNotifier()
+        result = _dispatch_trade_signals(
+            snapshot, _reference_snapshot(snapshot), lambda _: self.candles, store, notifier,
+        )
+        self.assertEqual(notifier.signals, [])
+        self.assertEqual(result.events, ())
+        self.assertEqual(result.details, ())
+        self.assertEqual(store.states["PEPE"], state)
+
+    def test_cooldown_without_a_current_comparison_needs_no_kline_request(self):
+        snapshot = {"complete": True, "comparisons": []}
+        store = MemoryStore()
+        store.states["PEPE"] = TradeSignalState(
+            status=REENTRY_COOLDOWN, binance_symbol="1000PEPEUSDT",
+            cooldown_until_candle_close_time=self.candles[-1].close_time,
+        )
+
+        def unavailable(symbol):
+            self.fail(f"unexpected K-line request for {symbol}")
+
+        for result in (
+            _dispatch_trade_signals(snapshot, None, unavailable, store, RecordingNotifier()),
+            _scan_trade_conditions(snapshot, None, unavailable, store.states),
+        ):
+            self.assertEqual(result.failures, ())
+            self.assertEqual(result.scans, ())
+        self.assertIn("PEPE", store.states)
+
     def test_kline_request_failures_preserve_funding_for_new_and_active_scans(self):
         def fail_klines(symbol):
             raise DataSourceRequestError("Binance K-line request failed")
@@ -995,6 +1049,31 @@ class TradeDispatchTests(unittest.TestCase):
         self.assertEqual(notifier.exit_longs[0][2], 104)
         self.assertEqual(result.details[0].candle_close_time, candles[-2].close_time)
         self.assertEqual(store.states["PEPE"].status, REENTRY_COOLDOWN)
+
+        recent = [*candles[:-2], candles[-1]]
+
+        def restore_history(symbol, received, checkpoint):
+            self.assertEqual((symbol, received, checkpoint), ("PEPEUSDT", recent, last_processed))
+            return candles
+
+        active = TradeSignalState(
+            status="long", entry_price=100, stop_loss=96, entry_atr=2,
+            highest_close=100, last_processed_candle_close_time=last_processed,
+            binance_symbol="PEPEUSDT",
+        )
+        recovered_store = MemoryStore()
+        recovered_store.states["PEPE"] = active
+        recovered_dispatch = _dispatch_trade_signals(
+            snapshot, None, lambda _: recent, recovered_store, RecordingNotifier(),
+            backfill_loader=restore_history,
+        )
+        recovered_scan = _scan_trade_conditions(
+            snapshot, None, lambda _: recent, {"PEPE": active},
+            backfill_loader=restore_history,
+        )
+        self.assertEqual(recovered_dispatch.details[0].candle_close_time, candles[-2].close_time)
+        self.assertEqual(recovered_scan.scans[0].status, EXIT_LONG)
+        self.assertEqual(recovered_scan.scans[0].candle_close_time, candles[-2].close_time)
 
     def test_does_not_advance_replay_state_when_historical_exit_notification_fails(self) -> None:
         store = MemoryStore()

@@ -2,6 +2,7 @@ import json
 import logging
 from logging.handlers import TimedRotatingFileHandler
 import os
+import signal
 from pathlib import Path
 import tempfile
 import threading
@@ -88,6 +89,9 @@ class FakeStore:
     def set_trade_signal_state(self, symbol, state) -> None:
         self.trade_states[symbol] = state
 
+    def clear_trade_signal_state(self, symbol) -> None:
+        self.trade_states.pop(symbol, None)
+
 class TradeSignalOnlyNotifier:
     def send(self, event, comparison) -> None:
         raise AssertionError("不应发送 OI 埋伏候选提醒")
@@ -96,10 +100,37 @@ class TradeSignalOnlyNotifier:
 def new_application(binance_min_turnover_usd: float = 5_000_000) -> MonitorApplication:
     application = MonitorApplication.__new__(MonitorApplication)
     application.binance_min_turnover_usd = binance_min_turnover_usd
+    application.trade_kline_backfill_loader = None
     return application
 
 
 class AppRefreshTests(unittest.TestCase):
+    def test_keeps_boundary_cooldown_when_binance_can_be_one_bar_behind(self):
+        application = new_application()
+        application.coordinator = FakeCoordinator()
+        application.store = FakeStore()
+        application.notifier = None
+        application.trade_kline_loader = object()
+        application._lock = threading.Lock()
+        captured = datetime.fromisoformat(application.coordinator.snapshot["captured_at"])
+        latest_close = int(captured.timestamp() * 1000) - 1
+        interval = FIFTEEN_MINUTES_MILLISECONDS
+        application.store.trade_states = {
+            "OLD": TradeSignalState(
+                status=REENTRY_COOLDOWN, cooldown_until_candle_close_time=latest_close - 3 * interval,
+            ),
+            "BOUNDARY": TradeSignalState(
+                status=REENTRY_COOLDOWN, cooldown_until_candle_close_time=latest_close - 2 * interval,
+            ),
+            "RECENT": TradeSignalState(
+                status=REENTRY_COOLDOWN, cooldown_until_candle_close_time=latest_close - interval,
+            ),
+        }
+        with patch("app.scan_trade_conditions", return_value=TradeConditionScanResult((), ())) as scan:
+            application.refresh()
+        self.assertEqual(set(application.store.trade_states), {"BOUNDARY", "RECENT"})
+        self.assertEqual(set(scan.call_args.args[3]), {"BOUNDARY", "RECENT"})
+
     def test_incomplete_snapshot_still_dispatches_active_risk_signals(self) -> None:
         application = new_application()
         application.coordinator = FakeCoordinator(
@@ -174,6 +205,7 @@ class AppRefreshTests(unittest.TestCase):
                 "PEPE": application.store.trade_states["PEPE"],
                 "DOGE": application.store.trade_states["DOGE"],
             },
+            backfill_loader=None,
         )
         self.assertEqual(snapshot["notification"]["status"], "not_configured")
         self.assertEqual(
@@ -285,6 +317,7 @@ class AppRefreshTests(unittest.TestCase):
             application.trade_kline_loader,
             application.store,
             application.notifier,
+            backfill_loader=None,
         )
         self.assertEqual(
             application.store.reference_request,
@@ -395,7 +428,7 @@ class AppRefreshTests(unittest.TestCase):
             binance_symbol="DOGEUSDT",
         )
 
-        def fail_after_state_change(*_args) -> None:
+        def fail_after_state_change(*_args, backfill_loader=None) -> None:
             application.store.trade_states = {
                 "PEPE": TradeSignalState(status=REENTRY_COOLDOWN),
                 "DOGE": doge_state,
@@ -420,6 +453,7 @@ class AppRefreshTests(unittest.TestCase):
                 "PEPE": application.store.trade_states["PEPE"],
                 "DOGE": doge_state,
             },
+            backfill_loader=None,
         )
         self.assertEqual(application.store.trade_states["DOGE"], updated_doge_state)
         self.assertEqual(snapshot["notification"]["trade_signal_status"], "error")
@@ -453,6 +487,7 @@ class AppRefreshTests(unittest.TestCase):
             None,
             application.trade_kline_loader,
             {"PEPE": initial_state},
+            backfill_loader=None,
         )
         self.assertEqual(snapshot["notification"]["trade_signal_status"], "error")
 
@@ -713,6 +748,59 @@ class JsonResponseTests(unittest.TestCase):
 
 
 class StartupConfigurationTests(unittest.TestCase):
+    def test_disables_wecom_for_a_whitespace_only_webhook(self) -> None:
+        with patch("app.SnapshotStore"), patch.dict(os.environ, {
+            "COINMARKETCAP_API_KEY": "test-key",
+            "WECOM_ROBOT_WEBHOOK_URL": "  ",
+        }):
+            self.assertIsNone(MonitorApplication().notifier)
+
+    def test_accepts_zero_log_backups(self) -> None:
+        from app import main
+
+        with patch.dict(os.environ, {}, clear=True), patch(
+            "sys.argv", ["app.py", "--log-backup-count", "0"]
+        ), patch("app.configure_logging") as logging_config, patch(
+            "app.MonitorApplication"
+        ), patch("app.ThreadingHTTPServer"):
+            main()
+        logging_config.assert_called_once_with(None, 0)
+
+    def test_sigterm_drains_inflight_refresh_and_closes_server(self) -> None:
+        from app import _serve_monitor
+
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+        shutdown = threading.Event()
+        server = Mock()
+        main_thread = threading.current_thread()
+
+        def refresh():
+            started.set()
+            if release.wait(2):
+                finished.set()
+
+        def request_shutdown():
+            if threading.current_thread() is not main_thread:
+                shutdown.set()
+
+        def serve_forever():
+            self.assertTrue(started.wait(2))
+            handler = register.call_args.args[1]
+            handler(signal.SIGTERM, None)
+            self.assertTrue(shutdown.wait(2))
+            self.assertFalse(finished.is_set())
+
+        server.serve_forever.side_effect = serve_forever
+        server.shutdown.side_effect = request_shutdown
+        server.server_close.side_effect = release.set
+        with patch("app.signal.signal", return_value=signal.SIG_DFL) as register:
+            _serve_monitor(server, Mock(refresh=refresh), 120)
+        self.assertTrue(finished.is_set())
+        server.server_close.assert_called_once()
+        register.assert_called_with(signal.SIGTERM, signal.SIG_DFL)
+
     def test_rejects_empty_required_environment_value(self) -> None:
         with patch.dict(os.environ, {"COINMARKETCAP_API_KEY": "   "}):
             with self.assertRaisesRegex(RuntimeError, "must not be empty"):

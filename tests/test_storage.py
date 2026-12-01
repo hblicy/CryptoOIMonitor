@@ -397,6 +397,40 @@ class SnapshotStoreTests(unittest.TestCase):
             finally:
                 connection.close()
 
+    def test_prunes_past_sqlite_parameter_limit_and_respects_timezone(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = SnapshotStore(Path(temp_dir) / "monitor.db", retention_days=1)
+            original_connect = store._connect
+
+            def open_with_small_variable_limit():
+                connection = original_connect()
+                connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 8)
+                return connection
+
+            with store._connection() as connection:
+                connection.executemany(
+                    "INSERT INTO snapshots (captured_at, payload) VALUES (?, '{}')",
+                    [("2026-07-03T00:00:00+08:00",)] * 12
+                    + [("2026-07-02T20:00:00-04:00",)],
+                )
+            with patch.object(store, "_connect", side_effect=open_with_small_variable_limit):
+                store.save_snapshot({"captured_at": "2026-07-04T00:00:00+00:00"})
+            with store._connection() as connection:
+                rows = connection.execute("SELECT captured_at FROM snapshots ORDER BY id").fetchall()
+                self.assertIn(
+                    "snapshots_captured_at", {index[1] for index in connection.execute("PRAGMA index_list(snapshots)")}
+                )
+            self.assertEqual(rows, [("2026-07-02T20:00:00-04:00",), ("2026-07-04T00:00:00+00:00",)])
+
+    def test_skips_vacuum_when_free_space_is_below_twice_database_size(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = SnapshotStore(Path(temp_dir) / "monitor.db")
+            available = store.database_path.stat().st_size * 2 - 1
+            with patch("crypto_oi_monitor.storage.shutil.disk_usage", return_value=SimpleNamespace(free=available)), patch.object(store, "_connect") as connect:
+                with self.assertLogs("crypto_oi_monitor.storage", level="ERROR"):
+                    store._compact_database()
+            connect.assert_not_called()
+
     def test_keeps_only_latest_snapshot_when_free_disk_is_low(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir, patch(
             "crypto_oi_monitor.storage.shutil.disk_usage",
