@@ -1,14 +1,17 @@
 import unittest
+from unittest.mock import Mock, patch
 
 from crypto_oi_monitor.trading import (
     BINANCE_KLINES_URL,
     LONG,
     Candle,
     TradeIndicators,
+    backfill_binance_closed_candles,
     entry_reasons,
     evaluate_trade_setup,
     fetch_binance_closed_candles,
     cooldown_candles_for_volatility_ratio,
+    dynamic_cooldown_candles,
     stop_long_reasons,
     trade_indicators,
     update_trailing_stop,
@@ -36,6 +39,87 @@ def _warm_candles(closes: list[float], warmup_close: float = 100) -> list[Candle
 
 
 class TradeSetupTests(unittest.TestCase):
+    def test_backfills_older_windows_and_internal_gaps_by_closed_candle(self) -> None:
+        minutes = 15 * 60 * 1000
+        candles = _candles([100] * 12)
+
+        class HistoryClient:
+            calls = []
+
+            def get_json(self, url, params):
+                self.calls.append(params)
+                matching = [
+                    [bar.close_time - minutes + 1, "100", bar.high, bar.low, bar.close,
+                     "10", bar.close_time, bar.quote_volume]
+                    for bar in candles
+                    if int(params.get("startTime", 0)) <= bar.close_time - minutes + 1
+                    and bar.close_time <= int(params["endTime"])
+                ]
+                return matching[-int(params["limit"]):]
+
+        client = HistoryClient()
+        with patch("crypto_oi_monitor.trading.REQUIRED_CLOSED_CANDLES", 4), patch(
+            "crypto_oi_monitor.trading.BINANCE_KLINE_FETCH_LIMIT", 3
+        ):
+            result = backfill_binance_closed_candles(
+                client, "ETHUSDT", [*candles[7:9], *candles[10:]], candles[2].close_time,
+            )
+        self.assertEqual(result, candles)
+        self.assertEqual([call["limit"] for call in client.calls], ["3", "3", "1", "1"])
+
+    def test_pre_checkpoint_maintenance_gap_does_not_request_a_missing_candle(self) -> None:
+        candles = _warm_candles([100] * 4)
+        recent = [*candles[:500], *candles[501:]]
+        client = Mock()
+        client.get_json.return_value = []
+
+        result = backfill_binance_closed_candles(
+            client, "ETHUSDT", recent, candles[-2].close_time,
+        )
+
+        self.assertEqual(result, recent)
+        client.get_json.assert_not_called()
+
+    def test_fetches_enough_actual_warmup_candles_across_a_maintenance_gap(self) -> None:
+        interval = 15 * 60 * 1000
+        candles = _candles([100] * 12)
+        available = [*candles[:3], *candles[4:]]
+        client = Mock()
+
+        def get_json(_url, params):
+            rows = [
+                [bar.close_time - interval + 1, "100", bar.high, bar.low, bar.close,
+                 "10", bar.close_time, bar.quote_volume]
+                for bar in available
+                if int(params.get("startTime", 0)) <= bar.close_time - interval + 1
+                and bar.close_time <= int(params["endTime"])
+            ]
+            return rows[-int(params["limit"]):]
+
+        client.get_json.side_effect = get_json
+        with patch("crypto_oi_monitor.trading.REQUIRED_CLOSED_CANDLES", 4):
+            result = backfill_binance_closed_candles(
+                client, "ETHUSDT", candles[7:], candles[4].close_time,
+            )
+
+        self.assertEqual(result, available[1:])
+        warmup_params = client.get_json.call_args_list[0].args[1]
+        self.assertNotIn("startTime", warmup_params)
+        self.assertEqual(warmup_params["endTime"], str(candles[4].close_time))
+
+    def test_reports_a_missing_unprocessed_candle_after_backfill(self) -> None:
+        candles = _warm_candles([100] * 3)
+
+        class EmptyHistory:
+            def get_json(self, url, params):
+                return []
+
+        with self.assertRaisesRegex(ValueError, "does not cover the trailing replay gap"):
+            backfill_binance_closed_candles(
+                EmptyHistory(), "ETHUSDT", [*candles[:1001], candles[-1]],
+                candles[1000].close_time,
+            )
+
     def test_rejects_invalid_candle_numbers(self) -> None:
         invalid_candles = (
             (float("nan"), 99, 100, 10),
@@ -70,6 +154,15 @@ class TradeSetupTests(unittest.TestCase):
         self.assertEqual(cooldown_candles_for_volatility_ratio(0.800001), 4)
         self.assertEqual(cooldown_candles_for_volatility_ratio(1.2), 4)
         self.assertEqual(cooldown_candles_for_volatility_ratio(1.200001), 6)
+
+    def test_uses_short_cooldown_after_an_entirely_flat_window(self) -> None:
+        candles = [Candle(index, 100, 100, 100, 1) for index in range(120)]
+        self.assertEqual(dynamic_cooldown_candles(candles), 3)
+
+    def test_uses_long_cooldown_after_volatility_resumes_from_zero(self) -> None:
+        candles = [Candle(index, 100, 100, 100, 1) for index in range(120)]
+        candles.append(Candle(120, 101, 99, 100, 1))
+        self.assertEqual(dynamic_cooldown_candles(candles), 6)
 
     @staticmethod
     def _valid_indicators(**changes) -> TradeIndicators:

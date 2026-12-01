@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+import logging
 import math
 from time import sleep
 from typing import Any, Protocol
 
 from .domain import ContractOpenInterest, is_binance_universe_member
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -75,6 +80,7 @@ def parse_binance_universe(
 ) -> dict[str, BinanceInstrument]:
     tickers_by_symbol = {ticker["symbol"]: ticker for ticker in tickers}
     universe: dict[str, BinanceInstrument] = {}
+    ambiguous: set[str] = set()
     for instrument in exchange_info["symbols"]:
         if instrument["quoteAsset"] != "USDT" or instrument["status"] != "TRADING":
             continue
@@ -89,8 +95,16 @@ def parse_binance_universe(
         ):
             continue
         canonical = canonical_symbol(instrument["baseAsset"])
+        if canonical in ambiguous:
+            continue
         if canonical in universe:
-            raise ValueError(f"Binance universe has duplicate canonical symbol: {canonical}")
+            previous = universe.pop(canonical)
+            ambiguous.add(canonical)
+            LOGGER.warning(
+                "Binance contracts %s and %s map to %s; excluding this asset from the entry universe",
+                previous.symbol, instrument["symbol"], canonical,
+            )
+            continue
         universe[canonical] = BinanceInstrument(
             canonical,
             instrument["symbol"],
@@ -124,6 +138,7 @@ def parse_bingx_open_interest(
     open_interest_by_symbol: dict[str, dict[str, Any]],
     selected_assets: set[str],
 ) -> list[ContractOpenInterest]:
+    _check_response_code("BingX", contracts_payload, "code", "0")
     result: list[ContractOpenInterest] = []
     for contract in contracts_payload["data"]:
         if contract["currency"] != "USDT" or contract["status"] != 1:
@@ -163,6 +178,7 @@ def _base_oi_with_mark_price(
 def parse_okx_open_interest(
     payload: dict[str, Any], selected_assets: set[str]
 ) -> list[ContractOpenInterest]:
+    _check_response_code("OKX", payload, "code", "0")
     contracts: list[ContractOpenInterest] = []
     for item in payload["data"]:
         instrument_id = item["instId"]
@@ -179,6 +195,7 @@ def parse_okx_open_interest(
 def parse_bybit_open_interest(
     payload: dict[str, Any], selected_assets: set[str]
 ) -> list[ContractOpenInterest]:
+    _check_response_code("Bybit", payload, "retCode", "0")
     contracts: list[ContractOpenInterest] = []
     for item in payload["result"]["list"]:
         symbol = item["symbol"]
@@ -195,6 +212,7 @@ def parse_bybit_open_interest(
 def parse_kucoin_open_interest(
     payload: dict[str, Any], selected_assets: set[str]
 ) -> list[ContractOpenInterest]:
+    _check_response_code("KuCoin", payload, "code", "200000")
     result: list[ContractOpenInterest] = []
     for item in payload["data"]:
         if (
@@ -225,6 +243,10 @@ def parse_mexc_open_interest(
     tickers_payload: dict[str, Any],
     selected_assets: set[str],
 ) -> list[ContractOpenInterest]:
+    for payload in (contracts_payload, tickers_payload):
+        _check_response_code("MEXC", payload, "code", "0")
+        if payload.get("success", True) is not True:
+            raise ValueError("MEXC returned success=false")
     tickers = {item["symbol"]: item for item in tickers_payload["data"]}
     result: list[ContractOpenInterest] = []
     for contract in contracts_payload["data"]:
@@ -259,6 +281,8 @@ def parse_bitget_open_interest(
     contracts_payload: dict[str, Any],
     selected_assets: set[str],
 ) -> list[ContractOpenInterest]:
+    for payload in (open_interest_payload, tickers_payload, contracts_payload):
+        _check_response_code("Bitget", payload, "code", "00000")
     tickers = {item["symbol"]: item for item in tickers_payload["data"]}
     contracts = {item["symbol"]: item for item in contracts_payload["data"]}
     result: list[ContractOpenInterest] = []
@@ -270,9 +294,13 @@ def parse_bitget_open_interest(
         canonical = canonical_symbol(contract["baseCoin"])
         if canonical not in selected_assets:
             continue
+        ticker = tickers.get(symbol)
+        if ticker is None:
+            LOGGER.warning("Bitget open interest has no matching ticker for %s", symbol)
+            continue
         oi_usd = (
             float(item["openInterest"])
-            * float(tickers[symbol]["markPrice"])
+            * float(ticker["markPrice"])
         )
         result.append(ContractOpenInterest("Bitget", symbol, oi_usd, canonical))
     return result
@@ -295,9 +323,13 @@ def parse_gate_open_interest(
         canonical = canonical_symbol(base)
         if canonical not in selected_assets:
             continue
+        multiplier = multipliers.get(symbol)
+        if multiplier is None:
+            LOGGER.warning("Gate ticker has no matching contract multiplier for %s", symbol)
+            continue
         oi_usd = (
             float(ticker["total_size"])
-            * multipliers[symbol]
+            * multiplier
             * float(ticker["mark_price"])
         )
         result.append(ContractOpenInterest("Gate", symbol, oi_usd, canonical))
@@ -364,28 +396,25 @@ def fetch_binance_open_interest(
     }
     contracts = _fetch_base_oi_for_universe(
         client,
-        universe,
+        universe.values(),
         BINANCE_OPEN_INTEREST_URL,
         {symbol: item["markPrice"] for symbol, item in mark_data.items()},
         parse_binance_open_interest,
     )
-    return [
-        replace(
-            contract,
-            funding_rate=(
-                None
-                if mark_data[contract.symbol].get("lastFundingRate") is None
-                else float(mark_data[contract.symbol]["lastFundingRate"])
-            ),
-        )
-        for contract in contracts
-    ]
+    result: list[ContractOpenInterest] = []
+    for contract in contracts:
+        rate = mark_data[contract.symbol].get("lastFundingRate")
+        if isinstance(rate, str):
+            rate = rate.strip() or None
+        result.append(replace(contract, funding_rate=None if rate is None else float(rate)))
+    return result
 
 
 def fetch_bingx_open_interest(
     client: PublicHttpClient, selected_assets: set[str]
 ) -> list[ContractOpenInterest]:
     contracts_payload = client.get_json(BINGX_CONTRACTS_URL)
+    _check_response_code("BingX", contracts_payload, "code", "0")
     symbols = [
         contract["symbol"]
         for contract in contracts_payload["data"]
@@ -403,7 +432,8 @@ def fetch_bingx_open_interest(
                 ),
                 batch,
             )
-            for response in responses:
+            for symbol, response in zip(batch, responses, strict=True):
+                _check_response_code(f"BingX {symbol}", response, "code", "0")
                 open_interest = response["data"]
                 open_interest_by_symbol[open_interest["symbol"]] = open_interest
         if start + BINGX_OI_BATCH_SIZE < len(symbols):
@@ -488,24 +518,21 @@ def fetch_aster_open_interest(
     client: PublicHttpClient, selected_assets: set[str]
 ) -> list[ContractOpenInterest]:
     instruments = client.get_json(ASTER_EXCHANGE_INFO_URL)["symbols"]
-    symbols = {
-        canonical_symbol(item["baseAsset"]): item["symbol"]
+    selected_instruments = [
+        BinanceInstrument(canonical, item["symbol"])
         for item in instruments
         if item["quoteAsset"] == "USDT"
         and item["contractType"] == "PERPETUAL"
         and item["status"] == "TRADING"
-        and canonical_symbol(item["baseAsset"]) in selected_assets
-    }
+        and (canonical := canonical_symbol(item["baseAsset"])) in selected_assets
+    ]
     mark_prices = {
         item["symbol"]: item["markPrice"]
         for item in client.get_json(ASTER_MARK_PRICE_URL)
     }
     return _fetch_base_oi_for_universe(
         client,
-        {
-            canonical: BinanceInstrument(canonical, symbol)
-            for canonical, symbol in symbols.items()
-        },
+        selected_instruments,
         ASTER_OPEN_INTEREST_URL,
         mark_prices,
         parse_aster_open_interest,
@@ -514,7 +541,7 @@ def fetch_aster_open_interest(
 
 def _fetch_base_oi_for_universe(
     client: PublicHttpClient,
-    universe: dict[str, BinanceInstrument],
+    instruments: Iterable[BinanceInstrument],
     open_interest_url: str,
     mark_prices: dict[str, str],
     parser: Any,
@@ -528,4 +555,11 @@ def _fetch_base_oi_for_universe(
         )
 
     with ThreadPoolExecutor(max_workers=MAX_OI_WORKERS) as executor:
-        return list(executor.map(fetch_one, universe.values()))
+        return list(executor.map(fetch_one, instruments))
+
+
+def _check_response_code(
+    venue: str, payload: dict[str, Any], field: str, success: str
+) -> None:
+    if field in payload and str(payload[field]) != success:
+        raise ValueError(f"{venue} returned {field}={payload[field]!r}")

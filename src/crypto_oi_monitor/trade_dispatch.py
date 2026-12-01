@@ -38,6 +38,7 @@ NO_ADD = "no_add"
 REENTRY_COOLDOWN = "reentry_cooldown"
 TRADE_CONDITION_LIST_INTERVAL = timedelta(hours=1)
 LOGGER = logging.getLogger(__name__)
+KlineBackfillLoader = Callable[[str, list[Candle], int], list[Candle]]
 
 
 @dataclass(frozen=True)
@@ -401,6 +402,8 @@ def dispatch_trade_signals(
     kline_loader: Callable[[str], list[Candle]],
     store: TradeSignalStateStore,
     notifier: TradeSignalNotifier,
+    *,
+    backfill_loader: KlineBackfillLoader | None = None,
 ) -> TradeSignalDispatchResult:
     store.apply_pending_trade_signal_states()
     complete = snapshot["complete"] is True
@@ -446,7 +449,7 @@ def dispatch_trade_signals(
         if (
             canonical_symbol in comparisons_by_symbol
             or state is None
-            or state.status not in {LONG, NO_ADD, REENTRY_COOLDOWN}
+            or state.status not in {LONG, NO_ADD}
         ):
             continue
         if state.binance_symbol is None:
@@ -479,7 +482,10 @@ def dispatch_trade_signals(
         if comparison["canonical_symbol"] not in state_failures_by_symbol
     ]
     candles_by_symbol, failures, failures_by_symbol = _load_trade_candles(
-        candidate_comparisons, kline_loader
+        candidate_comparisons,
+        kline_loader,
+        {comparison["canonical_symbol"]: state for comparison, state in candidates},
+        backfill_loader,
     )
     failures = state_failures + failures
     failures_by_symbol = {**state_failures_by_symbol, **failures_by_symbol}
@@ -756,7 +762,7 @@ def dispatch_trade_signals(
                     event_id = _trade_notification_event_id(
                         EXIT_LONG, canonical_symbol, state=state
                     )
-                    _deliver_trade_notification_once(
+                    sent = _deliver_trade_notification_once(
                         store,
                         event_id,
                         canonical_symbol,
@@ -776,6 +782,8 @@ def dispatch_trade_signals(
                     store.mark_trade_notification_state_applied(event_id)
                 except Exception as error:
                     record_candidate_failure(canonical_symbol, error)
+                    continue
+                if not sent:
                     continue
                 dispatched.append(EXIT_LONG)
                 details.append(
@@ -995,7 +1003,7 @@ def dispatch_trade_signals(
                 canonical_symbol,
                 candle_close_time=signal.candle_close_time,
             )
-            _deliver_trade_notification_once(
+            sent = _deliver_trade_notification_once(
                 store,
                 event_id,
                 canonical_symbol,
@@ -1007,6 +1015,8 @@ def dispatch_trade_signals(
                     signal_event_type,
                 ),
             )
+            if not sent:
+                continue
             store.set_trade_signal_state(
                 canonical_symbol,
                 next_state,
@@ -1052,7 +1062,7 @@ def dispatch_trade_signals(
                 ),
             )
         )
-    scans = [scan_by_symbol[symbol] for symbol in scan_order]
+    scans = [_with_reference_oi(scan_by_symbol[symbol], reference_oi) for symbol in scan_order]
     return TradeSignalDispatchResult(
         tuple(dispatched), tuple(failures), tuple(details), tuple(scans)
     )
@@ -1173,6 +1183,8 @@ def scan_trade_conditions(
     reference_snapshot: dict[str, Any] | None,
     kline_loader: Callable[[str], list[Candle]],
     trade_signal_states: dict[str, TradeSignalState | str] | None = None,
+    *,
+    backfill_loader: KlineBackfillLoader | None = None,
 ) -> TradeConditionScanResult:
     complete = snapshot["complete"] is True
     persisted_states = {
@@ -1227,6 +1239,8 @@ def scan_trade_conditions(
             continue
         comparison = current_comparisons.get(canonical_symbol)
         if comparison is None:
+            if state.status == REENTRY_COOLDOWN:
+                continue
             comparison = {
                 "canonical_symbol": canonical_symbol,
                 "total_oi_usd": None,
@@ -1253,7 +1267,7 @@ def scan_trade_conditions(
         if comparison["canonical_symbol"] not in failures_by_symbol
     ]
     candles_by_symbol, load_failures, load_failures_by_symbol = _load_trade_candles(
-        kline_comparisons, kline_loader
+        kline_comparisons, kline_loader, active_states, backfill_loader
     )
     failures = state_failures + load_failures
     failures_by_symbol.update(load_failures_by_symbol)
@@ -1350,12 +1364,16 @@ def scan_trade_conditions(
                 )
             )
     return TradeConditionScanResult(
-        tuple(scans), tuple(failures), tuple(state_updates)
+        tuple(_with_reference_oi(scan, reference_oi) for scan in scans),
+        tuple(failures), tuple(state_updates),
     )
 
 
 def _load_trade_candles(
-    comparisons: list[dict[str, Any]], kline_loader: Callable[[str], list[Candle]]
+    comparisons: list[dict[str, Any]],
+    kline_loader: Callable[[str], list[Candle]],
+    states: dict[str, TradeSignalState | None],
+    backfill_loader: KlineBackfillLoader | None,
 ) -> tuple[
     dict[str, list[Candle]],
     list[TradeSignalDispatchFailure],
@@ -1366,6 +1384,19 @@ def _load_trade_candles(
     failures_by_symbol: dict[str, TradeSignalDispatchFailure] = {}
     if not comparisons:
         return candles_by_symbol, failures, failures_by_symbol
+
+    def load(binance_symbol: str, state: TradeSignalState | None) -> list[Candle]:
+        candles = kline_loader(binance_symbol)
+        if (
+            backfill_loader is not None
+            and state is not None
+            and state.status in {LONG, NO_ADD}
+            and state.last_processed_candle_close_time is not None
+        ):
+            return backfill_loader(
+                binance_symbol, candles, state.last_processed_candle_close_time
+            )
+        return candles
 
     with ThreadPoolExecutor(
         max_workers=min(MAX_KLINE_WORKERS, len(comparisons))
@@ -1384,7 +1415,7 @@ def _load_trade_candles(
                 failures_by_symbol[canonical_symbol] = failure
                 continue
             futures.append(
-                (comparison, executor.submit(kline_loader, binance_symbol))
+                (comparison, executor.submit(load, binance_symbol, states.get(canonical_symbol)))
             )
         for comparison, future in futures:
             canonical_symbol = comparison["canonical_symbol"]
@@ -1687,19 +1718,10 @@ def _scan_trade_condition(
         quote_volume=indicators.quote_volume,
         previous_quote_volume=indicators.previous_quote_volume,
         aggregate_oi_usd=comparison["total_oi_usd"],
-        previous_aggregate_oi_usd=reference_oi.get(
-            comparison["canonical_symbol"]
-        ),
         ema200_slope_reference=indicators.ema200_slope_reference,
         average_quote_volume=indicators.average_quote_volume,
         adjusted_aggregate_oi=(
             float(comparison["total_oi_usd"]) / indicators.close
-        ),
-        previous_adjusted_aggregate_oi=(
-            None
-            if reference_oi.get(comparison["canonical_symbol"]) is None
-            else reference_oi[comparison["canonical_symbol"]]
-            / indicators.previous_close
         ),
     )
 
@@ -1754,6 +1776,23 @@ def _state_condition_scan(
 def _comparison_funding_rate(comparison: dict[str, Any]) -> float | None:
     rate = comparison.get("funding_rate")
     return rate if rate is not None and math.isfinite(rate) else None
+
+
+def _with_reference_oi(
+    scan: TradeConditionScan, reference_oi: dict[str, float]
+) -> TradeConditionScan:
+    if scan.status == EXIT_LONG:
+        return scan
+    previous = reference_oi.get(scan.canonical_symbol)
+    return replace(
+        scan,
+        previous_aggregate_oi_usd=previous,
+        previous_adjusted_aggregate_oi=(
+            previous / scan.previous_close
+            if previous is not None and scan.previous_close is not None
+            else None
+        ),
+    )
 
 
 def _funding_rate_entry_reasons(comparison: dict[str, Any]) -> tuple[str, ...]:

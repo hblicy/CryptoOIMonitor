@@ -1,11 +1,15 @@
 import unittest
 
 from crypto_oi_monitor.sources import (
+    ASTER_EXCHANGE_INFO_URL,
+    ASTER_MARK_PRICE_URL,
+    ASTER_OPEN_INTEREST_URL,
     BINANCE_EXCHANGE_INFO_URL,
     BINANCE_TICKERS_URL,
     BINANCE_MARK_PRICE_URL,
     BINANCE_OPEN_INTEREST_URL,
     BinanceInstrument,
+    fetch_aster_open_interest,
     fetch_binance_open_interest,
     HYPERLIQUID_INFO_URL,
     KUCOIN_CONTRACTS_URL,
@@ -112,6 +116,26 @@ class BinanceFundingClient:
 
 
 class FetcherTests(unittest.TestCase):
+    def test_fetches_all_aster_contracts_for_the_same_asset(self):
+        class AsterClient:
+            def get_json(self, url, params=None):
+                symbols = ("XUSDT", "1000XUSDT")
+                if url == ASTER_EXCHANGE_INFO_URL:
+                    return {"symbols": [
+                        {"symbol": symbol, "baseAsset": symbol.removesuffix("USDT"),
+                         "quoteAsset": "USDT", "contractType": "PERPETUAL", "status": "TRADING"}
+                        for symbol in symbols
+                    ]}
+                if url == ASTER_MARK_PRICE_URL:
+                    return [{"symbol": symbol, "markPrice": "2"} for symbol in symbols]
+                if url == ASTER_OPEN_INTEREST_URL:
+                    return {"symbol": params["symbol"], "openInterest": "3"}
+                raise AssertionError(url)
+
+        contracts = fetch_aster_open_interest(AsterClient(), {"X"})
+        self.assertEqual({item.symbol for item in contracts}, {"XUSDT", "1000XUSDT"})
+        self.assertEqual(sum(item.oi_usd for item in contracts), 12)
+
     def test_preserves_latest_binance_funding_from_the_existing_mark_price_request(self):
         client = BinanceFundingClient("-0.00012345")
         result = fetch_binance_open_interest(
@@ -125,12 +149,14 @@ class FetcherTests(unittest.TestCase):
         ])
 
     def test_missing_binance_funding_keeps_open_interest_available(self):
-        result = fetch_binance_open_interest(
-            BinanceFundingClient(None),
-            {"PEPE": BinanceInstrument("PEPE", "1000PEPEUSDT")},
-        )
-        self.assertEqual(result[0].oi_usd, 2)
-        self.assertIsNone(getattr(result[0], "funding_rate", None))
+        for rate in (None, "", "  "):
+            with self.subTest(rate=rate):
+                result = fetch_binance_open_interest(
+                    BinanceFundingClient(rate),
+                    {"PEPE": BinanceInstrument("PEPE", "1000PEPEUSDT")},
+                )
+                self.assertEqual(result[0].oi_usd, 2)
+                self.assertIsNone(result[0].funding_rate)
 
     def test_rejects_invalid_binance_funding_instead_of_silently_accepting_it(self):
         for rate in ("NaN", "Infinity", "-Infinity", "invalid"):

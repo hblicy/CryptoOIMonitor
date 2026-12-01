@@ -28,7 +28,7 @@ if [[ "$command_line" != *"$ROOT/app.py"* ]]; then
 fi
 
 kill -TERM "$pid"
-for _ in {1..50}; do
+for _ in {1..600}; do
   if ! kill -0 "$pid" 2>/dev/null; then
     rm -f "$PID_FILE"
     echo "服务已停止，PID：$pid"
@@ -37,7 +37,7 @@ for _ in {1..50}; do
   sleep 0.2
 done
 
-echo "服务未在 10 秒内退出，发送 SIGKILL：$pid" >&2
+echo "服务未在 120 秒内退出，发送 SIGKILL：$pid" >&2
 kill -KILL "$pid"
 sleep 0.2
 if kill -0 "$pid" 2>/dev/null; then

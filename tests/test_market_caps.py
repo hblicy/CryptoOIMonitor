@@ -14,6 +14,19 @@ from crypto_oi_monitor.market_caps import (
 
 
 class CoinMarketCapMarketCapTests(unittest.TestCase):
+    def test_skips_only_quotes_without_a_usd_market_cap(self) -> None:
+        result = parse_market_caps(
+            {"data": [{"id": 1, "symbol": "BTC"}, {"id": 2, "symbol": "ETH"},
+                      {"id": 3, "symbol": "SOL"}, {"id": 4, "symbol": "XRP"}]},
+            {"data": [{"id": 1, "quote": {"USD": {"market_cap": 1000}}},
+                      {"id": 2, "quote": {"EUR": {"market_cap": 900}}},
+                      {"id": 3, "quote": [{"symbol": "USD", "price": 10}]},
+                      {"id": 4}]},
+            {"BTC", "ETH", "SOL", "XRP"},
+        )
+        self.assertEqual(set(result.market_caps), {"BTC"})
+        self.assertEqual(result.unmapped_assets, ("ETH", "SOL", "XRP"))
+
     def test_reads_usd_market_cap_from_v3_quote_list(self) -> None:
         result = parse_market_caps(
             {"data": [{"id": 1, "symbol": "BTC"}]},

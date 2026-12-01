@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass
+import logging
 import math
 from statistics import median
 from typing import Any, Protocol
@@ -24,6 +26,7 @@ TRAILING_DISTANCE_ATR = 2
 COOLDOWN_BASELINE_CANDLES = 96
 LONG = "long"
 BINANCE_KLINES_URL = "https://fapi.binance.com/fapi/v1/klines"
+LOGGER = logging.getLogger(__name__)
 
 
 class BinanceKlineHttpClient(Protocol):
@@ -96,16 +99,7 @@ def fetch_binance_closed_candles(
             "limit": str(BINANCE_KLINE_FETCH_LIMIT),
         },
     )
-    candles = [
-        Candle(
-            close_time=int(candle[6]),
-            high=float(candle[2]),
-            low=float(candle[3]),
-            close=float(candle[4]),
-            quote_volume=float(candle[7]),
-        )
-        for candle in payload[:-1]
-    ]
+    candles = [_parse_binance_candle(row) for row in payload[:-1]]
     if len(candles) < REQUIRED_CLOSED_CANDLES:
         raise ValueError(
             "Binance returned only "
@@ -113,6 +107,90 @@ def fetch_binance_closed_candles(
             f"{REQUIRED_CLOSED_CANDLES} closed candles"
         )
     return candles
+
+
+def _parse_binance_candle(candle: list[Any]) -> Candle:
+    return Candle(
+        close_time=int(candle[6]),
+        high=float(candle[2]),
+        low=float(candle[3]),
+        close=float(candle[4]),
+        quote_volume=float(candle[7]),
+    )
+
+
+def backfill_binance_closed_candles(
+    client: BinanceKlineHttpClient,
+    symbol: str,
+    candles: list[Candle],
+    last_processed_close_time: int,
+) -> list[Candle]:
+    first_unprocessed = bisect_right(
+        candles, last_processed_close_time, key=lambda candle: candle.close_time
+    )
+    if first_unprocessed == len(candles):
+        return candles
+
+    interval = FIFTEEN_MINUTES_MILLISECONDS
+    result = candles[:first_unprocessed]
+    # Warmup uses a count of observed closes. Only unprocessed risk candles need continuity.
+    warmup_needed = REQUIRED_CLOSED_CANDLES - 1
+    end_close = min(last_processed_close_time, candles[0].close_time - interval)
+    while len(result) < warmup_needed:
+        count = min(warmup_needed - len(result), BINANCE_KLINE_FETCH_LIMIT)
+        page = _fetch_binance_history_page(client, symbol, count, end_close)
+        if not page:
+            raise ValueError(
+                f"Binance closed K-line history does not provide EMA200 warmup for {symbol}"
+            )
+        times = [candle.close_time for candle in page]
+        if len(page) > count or times != sorted(set(times)) or times[-1] > end_close:
+            raise ValueError(f"Binance returned an invalid EMA200 warmup page for {symbol}")
+        result = page + result
+        end_close = times[0] - interval
+
+    expected_close = last_processed_close_time + interval
+    for candle in candles[first_unprocessed:]:
+        gap = candle.close_time - expected_close
+        if gap < 0 or gap % interval:
+            raise ValueError(f"Binance closed K-line is not aligned to the replay interval for {symbol}")
+        while expected_close < candle.close_time:
+            count = min(
+                (candle.close_time - expected_close) // interval, BINANCE_KLINE_FETCH_LIMIT
+            )
+            end_close = expected_close + (count - 1) * interval
+            page = _fetch_binance_history_page(
+                client, symbol, count, end_close, first_close=expected_close
+            )
+            expected = list(range(expected_close, end_close + 1, interval))
+            if [row.close_time for row in page] != expected:
+                raise ValueError(
+                    "Binance closed K-line history does not cover the trailing replay gap "
+                    f"for {symbol}: requested close times {expected_close}–{end_close}, "
+                    f"received {len(page)} of {count} candles"
+                )
+            result.extend(page)
+            expected_close = end_close + interval
+        result.append(candle)
+        expected_close = candle.close_time + interval
+    backfilled_count = len(result) - len(candles)
+    if backfilled_count:
+        LOGGER.info("补拉 %s 根已收盘 Binance 15m K 线用于回放：%s", backfilled_count, symbol)
+    return result
+
+
+def _fetch_binance_history_page(
+    client: BinanceKlineHttpClient,
+    symbol: str,
+    count: int,
+    end_close: int,
+    *,
+    first_close: int | None = None,
+) -> list[Candle]:
+    params = {"symbol": symbol, "interval": "15m", "limit": str(count), "endTime": str(end_close)}
+    if first_close is not None:
+        params["startTime"] = str(first_close - FIFTEEN_MINUTES_MILLISECONDS + 1)
+    return [_parse_binance_candle(row) for row in client.get_json(BINANCE_KLINES_URL, params)]
 
 
 def evaluate_trade_setup(candles: list[Candle]) -> TradeSetup | None:
@@ -227,8 +305,8 @@ def update_trailing_stop(
 
 
 def cooldown_candles_for_volatility_ratio(volatility_ratio: float) -> int:
-    if volatility_ratio <= 0:
-        raise ValueError("Volatility ratio must be positive")
+    if volatility_ratio < 0:
+        raise ValueError("Volatility ratio must be non-negative")
     if volatility_ratio <= 0.8:
         return 3
     if volatility_ratio <= 1.2:
@@ -247,11 +325,10 @@ def dynamic_cooldown_candles(candles: list[Candle]) -> int:
     baseline = median(
         normalized_atr_values[-(COOLDOWN_BASELINE_CANDLES + 1) : -1]
     )
-    if baseline <= 0:
-        raise ValueError("Dynamic cooldown ATR baseline must be positive")
-    return cooldown_candles_for_volatility_ratio(
-        normalized_atr_values[-1] / baseline
-    )
+    current = normalized_atr_values[-1]
+    if baseline == 0:
+        return cooldown_candles_for_volatility_ratio(0 if current == 0 else math.inf)
+    return cooldown_candles_for_volatility_ratio(current / baseline)
 
 
 def exit_reasons(

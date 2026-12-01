@@ -30,6 +30,16 @@ export function manualRefreshRequestOptions(token) {
   };
 }
 
+export async function readManualRefreshResponse(response, storage) {
+  if (response.status === 403) {
+    storage.removeItem(MANUAL_REFRESH_TOKEN_KEY);
+  }
+  if (response.ok) return response.json();
+  const isJson = response.headers.get("Content-Type")?.includes("application/json");
+  const payload = isJson ? await response.json() : null;
+  throw new Error(payload?.error || (response.status === 403 ? "手动刷新未授权或已停用。" : "刷新失败"));
+}
+
 export function sourceHealthSummary(sources) {
   const sourceNames = SOURCE_GROUPS.flatMap((group) => group.sources);
   return {
@@ -130,11 +140,7 @@ function App() {
         "/api/refresh",
         manualRefreshRequestOptions(token),
       );
-      const payload = await response.json();
-      if (response.status === 403) {
-        window.sessionStorage.removeItem(MANUAL_REFRESH_TOKEN_KEY);
-      }
-      if (!response.ok) throw new Error(payload.error || "刷新失败");
+      const payload = await readManualRefreshResponse(response, window.sessionStorage);
       setSummary(payload);
       setRequestError("");
     } catch (error) {
@@ -205,7 +211,7 @@ function App() {
           ))}
         </div>
         <span className={`snapshot-state ${summary?.complete ? "snapshot-ok" : "snapshot-error"}`}>
-          {summary?.complete ? "所有数据源完整" : "数据源不完整，已暂停关注提醒推送"}
+          {summary?.complete ? "所有数据源完整" : "数据源不完整，已暂停新的做多推送"}
         </span>
       </section>
 
@@ -272,7 +278,7 @@ function App() {
       </section>
 
       <footer className="system-note">
-        {summary?.notification?.message || (summary?.notification?.status === "ok" ? "企业微信关注提醒状态正常。" : "企业微信状态待刷新。")}
+        {summary?.notification?.message || (summary?.notification?.status === "ok" ? "企业微信交易信号状态正常。" : "企业微信状态待刷新。")}
         {summary?.unmapped_assets?.length ? ` CoinMarketCap 未映射：${summary.unmapped_assets.join("、")}` : ""}
       </footer>
       <CmcCandidatePanel candidates={summary?.unmapped_candidates ?? []} />
