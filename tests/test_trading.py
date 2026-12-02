@@ -39,6 +39,24 @@ def _warm_candles(closes: list[float], warmup_close: float = 100) -> list[Candle
 
 
 class TradeSetupTests(unittest.TestCase):
+    def test_tail_protection_tightens_on_a_new_high_at_tp2(self) -> None:
+        self.assertEqual(
+            update_trailing_stop(100, 2, 105, 110, 112, current_atr=2),
+            (112, 109),
+        )
+        self.assertEqual(
+            update_trailing_stop(100, 2, 109, 112, 113, current_atr=5),
+            (113, 110),
+        )
+        self.assertEqual(
+            update_trailing_stop(100, 2, 108, 110, 112),
+            (112, 109),
+        )
+        self.assertEqual(
+            update_trailing_stop(100, 2, 109, 113, 110, current_atr=0.5),
+            (113, 109),
+        )
+
     def test_backfills_older_windows_and_internal_gaps_by_closed_candle(self) -> None:
         minutes = 15 * 60 * 1000
         candles = _candles([100] * 12)

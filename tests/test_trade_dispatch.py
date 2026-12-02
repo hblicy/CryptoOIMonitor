@@ -209,9 +209,13 @@ class MemoryStore:
 
 class RecordingNotifier:
     def __init__(self) -> None:
+        self.take_profit_updates = []
         self.signals = []
         self.stop_longs = []
         self.exit_longs = []
+
+    def send_take_profit_update(self, event, state) -> None:
+        self.take_profit_updates.append((event, state))
 
     def send_trade_signal(
         self, signal, comparison, previous_aggregate_oi_usd, event_type="long"
@@ -234,6 +238,174 @@ class RecordingNotifier:
                 cooldown_candles,
             )
         )
+
+
+class TakeProfitDispatchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.store = MemoryStore()
+        self.notifier = RecordingNotifier()
+        self.candles = _warm_candles([100, 106, 106.5, 107.1, 112, 102])
+        self.store.states["ETH"] = TradeSignalState(
+            status="long", entry_price=100, entry_atr=2, stop_loss=96,
+            highest_close=100, binance_symbol="ETHUSDT", position_id="eth-1",
+            last_processed_candle_close_time=self.candles[-6].close_time,
+        )
+        self.market = {
+            "canonical_symbol": "ETH", "oi_to_market_cap": 1.2,
+            "total_oi_usd": 100, "funding_rate": -0.0001,
+            "contracts": [{"venue": "Binance", "symbol": "ETHUSDT"}],
+        }
+
+    def scan(self, end, *, notify=None):
+        return dispatch_trade_signals(
+            {"complete": True, "comparisons": [self.market]},
+            lambda _: self.candles[:end] if end else self.candles,
+            self.store, notify or self.notifier,
+        )
+
+    def test_groups_activation_and_tp1_and_throttles_protection_updates(self) -> None:
+        first = self.scan(-4)
+        self.assertEqual(first.events, ("take_profit_update",))
+        self.assertEqual(first.details[0].reasons, ("protection_activated", "tp1"))
+        self.assertEqual(first.scans[0].protection_price, 102)
+        self.assertEqual(first.scans[0].next_take_profit_price, 112)
+        self.assertEqual(self.scan(-4).events, ())
+        self.assertEqual(self.scan(-3).events, ())
+        self.assertEqual(self.store.states["ETH"].stop_loss, 102.5)
+        self.assertEqual(self.scan(-2).details[0].reasons, ("protection_raised",))
+        self.assertEqual(self.scan(-1).details[0].reasons, ("tp2",))
+        self.assertIsNone(self.scan(-1).scans[0].next_take_profit_price)
+        self.assertEqual(self.scan(0).events, (EXIT_LONG,))
+
+    def test_mandatory_exit_suppresses_stale_milestones_on_replay(self) -> None:
+        result = self.scan(0)
+        self.assertEqual(result.events, (EXIT_LONG,))
+        self.assertEqual(self.notifier.take_profit_updates, [])
+
+    def test_replay_reports_tp2_hit_even_after_price_falls_back_below_target(self) -> None:
+        self.candles = _warm_candles([100, 106, 113, 111])
+        self.store.states["ETH"] = replace(
+            self.store.states["ETH"], last_processed_candle_close_time=self.candles[-4].close_time,
+        )
+        self.assertEqual(self.scan(-2).details[0].reasons, ("protection_activated", "tp1"))
+        replayed = self.scan(0)
+        self.assertEqual(replayed.details[0].reasons, ("tp2",))
+        self.assertEqual(replayed.details[0].close, 111)
+        self.assertIsNone(replayed.scans[0].next_take_profit_price)
+        self.assertEqual(self.store.states["ETH"].notified_tp_stage, 2)
+        self.assertEqual(self.scan(0).events, ())
+
+    def test_skips_old_position_advisory_when_resume_write_fails_or_is_deduplicated(self) -> None:
+        class FailResumeWrite(MemoryStore):
+            def set_trade_signal_state(self, symbol, state) -> None:
+                if state.status == "long":
+                    raise RuntimeError("resume state write failed")
+                super().set_trade_signal_state(symbol, state)
+
+        candles = _second_long_setup_candles()
+        state = replace(
+            self.store.states["ETH"], status=NO_ADD, entry_atr=1,
+            stop_loss=103, highest_close=candles[-1].close,
+            last_processed_candle_close_time=candles[-1].close_time,
+        )
+        for store in (FailResumeWrite(), MemoryStore()):
+            with self.subTest(store=type(store).__name__):
+                store.states["ETH"] = state
+                notifier = RecordingNotifier()
+                if type(store) is MemoryStore:
+                    store.delivered_notifications.add(f"trade:resume_long:ETH:{candles[-1].close_time}")
+                result = dispatch_trade_signals(
+                    {"complete": True, "comparisons": [self.market]},
+                    lambda _: candles, store, notifier,
+                )
+                self.assertEqual(notifier.take_profit_updates, [])
+                self.assertEqual(result.events, ())
+                if isinstance(store, FailResumeWrite):
+                    self.assertEqual(len(result.failures), 1)
+                    self.assertIn("resume state write failed", result.failures[0].message)
+                    self.assertEqual(store.pending_trade_states["ETH"].status, "long")
+                else:
+                    self.assertEqual(result.failures, ())
+                    self.assertEqual(notifier.signals, [])
+
+    def test_skips_advisory_when_stop_long_state_write_fails(self) -> None:
+        class FailStopLongWrite(MemoryStore):
+            def set_trade_signal_state(self, symbol, state) -> None:
+                if state.status == NO_ADD:
+                    raise RuntimeError("stop-long state write failed")
+                super().set_trade_signal_state(symbol, state)
+
+        store = FailStopLongWrite()
+        store.states.update(self.store.states)
+        self.store = store
+        self.market["oi_to_market_cap"] = 0.85
+        result = self.scan(-4)
+        self.assertEqual(self.notifier.take_profit_updates, [])
+        self.assertIn("stop-long state write failed", result.failures[0].message)
+        self.assertEqual(self.store.states["ETH"].stop_loss, 102)
+        self.assertEqual(self.store.states["ETH"].notified_tp_stage, 0)
+
+    def test_ignores_wicks_and_groups_both_targets_on_a_single_close(self) -> None:
+        self.candles[-5] = replace(self.candles[-5], high=114, low=104, close=105)
+        wick = self.scan(-4)
+        self.assertEqual(wick.events, ())
+        self.assertEqual(wick.scans[0].protection_price, 96)
+        self.candles[-4] = replace(self.candles[-4], high=114, close=112)
+        jumped = self.scan(-3)
+        self.assertEqual(jumped.details[0].reasons, ("protection_activated", "tp1", "tp2"))
+        self.assertEqual(self.scan(-3).events, ())
+
+    def test_failed_wecom_send_keeps_risk_checkpoint_and_retries(self) -> None:
+        class FailingNotifier(RecordingNotifier):
+            def send_take_profit_update(self, event, state) -> None:
+                raise RuntimeError("WeCom temporarily unavailable")
+
+        failed = self.scan(-4, notify=FailingNotifier())
+        self.assertIn("WeCom temporarily unavailable", failed.failures[0].message)
+        self.assertEqual(self.store.states["ETH"].stop_loss, 102)
+        self.assertEqual(self.store.states["ETH"].notified_tp_stage, 0)
+        self.assertEqual(self.scan(-4).details[0].reasons, ("protection_activated", "tp1"))
+        self.assertEqual(self.scan(-4).events, ())
+
+    def test_decay_uses_aligned_snapshots_and_warns_once_per_position(self) -> None:
+        candles = _candles(
+            [100] * 1001 + [103.9, 104.0, 104.1],
+            [100] * 1003 + [220],
+        )
+        def market_snapshot(candle, total, funding, delay=0):
+            return {
+                "complete": True,
+                "captured_at": datetime.fromtimestamp(
+                    candle.close_time / 1000 + delay, timezone.utc
+                ).isoformat(),
+                "comparisons": [{
+                    **self.market, "total_oi_usd": total, "funding_rate": funding,
+                }],
+            }
+
+        current = market_snapshot(candles[-1], 100, 0.0001)
+        previous = market_snapshot(candles[-2], 110, -0.0001)
+        earlier = market_snapshot(candles[-3], 120, -0.0001)
+        self.store.states["ETH"] = replace(
+            self.store.states["ETH"], last_processed_candle_close_time=candles[-2].close_time,
+            highest_close=104,
+        )
+        def run(prior, older):
+            history = {
+                int(candles[-2].close_time): prior,
+                int(candles[-3].close_time): older,
+            }
+            return _dispatch_trade_signals(
+                current, _reference_snapshot(current), lambda _: candles, self.store, self.notifier,
+                decay_snapshot_loader=lambda target, _: history.get(round(target.timestamp() * 1000)),
+            )
+
+        stale_previous = market_snapshot(candles[-2], 110, -0.0001, delay=360)
+        self.assertEqual(run(stale_previous, earlier).events, ())
+        warning = run(previous, earlier)
+        self.assertEqual(warning.details[0].reasons, ("funding_decay", "oi_decay"))
+        self.assertEqual(self.store.states["ETH"].status, "long")
+        self.assertEqual(run(previous, earlier).events, ())
 
 
 class FailingTradeSignalNotifier(RecordingNotifier):

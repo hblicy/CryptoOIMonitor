@@ -90,6 +90,10 @@ class SnapshotStore:
                 ("last_processed_candle_close_time", "INTEGER"),
                 ("binance_symbol", "TEXT"),
                 ("position_id", "TEXT"),
+                ("last_notified_stop_loss", "REAL"),
+                ("notified_tp_stage", "INTEGER NOT NULL DEFAULT 0"),
+                ("funding_decay_notified", "INTEGER NOT NULL DEFAULT 0"),
+                ("oi_decay_notified", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if column not in columns:
                     connection.execute(
@@ -346,7 +350,8 @@ class SnapshotStore:
                 """
                 SELECT side, entry_price, stop_loss, cooldown_until_candle_close_time,
                        entry_atr, highest_close, last_processed_candle_close_time,
-                       binance_symbol, position_id
+                       binance_symbol, position_id, last_notified_stop_loss,
+                       notified_tp_stage, funding_decay_notified, oi_decay_notified
                 FROM trade_signal_states
                 WHERE canonical_symbol = ?
                 """,
@@ -366,6 +371,10 @@ class SnapshotStore:
                 ),
                 binance_symbol=None if row[7] is None else str(row[7]),
                 position_id=None if row[8] is None else str(row[8]),
+                last_notified_stop_loss=None if row[9] is None else float(row[9]),
+                notified_tp_stage=int(row[10]),
+                funding_decay_notified=bool(row[11]),
+                oi_decay_notified=bool(row[12]),
             )
             if state.status in {"long", "no_add"} and (
                 state.entry_price is None
@@ -422,8 +431,12 @@ class SnapshotStore:
                     highest_close,
                     last_processed_candle_close_time,
                     binance_symbol,
-                    position_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    position_id,
+                    last_notified_stop_loss,
+                    notified_tp_stage,
+                    funding_decay_notified,
+                    oi_decay_notified
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(canonical_symbol) DO UPDATE SET
                     side = excluded.side,
                     entry_price = excluded.entry_price,
@@ -433,7 +446,11 @@ class SnapshotStore:
                     highest_close = excluded.highest_close,
                     last_processed_candle_close_time = excluded.last_processed_candle_close_time,
                     binance_symbol = excluded.binance_symbol,
-                    position_id = excluded.position_id
+                    position_id = excluded.position_id,
+                    last_notified_stop_loss = excluded.last_notified_stop_loss,
+                    notified_tp_stage = excluded.notified_tp_stage,
+                    funding_decay_notified = excluded.funding_decay_notified,
+                    oi_decay_notified = excluded.oi_decay_notified
                 """,
                 (
                     canonical_symbol,
@@ -446,6 +463,10 @@ class SnapshotStore:
                     state.last_processed_candle_close_time,
                     state.binance_symbol,
                     state.position_id,
+                    state.last_notified_stop_loss,
+                    state.notified_tp_stage,
+                    state.funding_decay_notified,
+                    state.oi_decay_notified,
                 ),
         )
 

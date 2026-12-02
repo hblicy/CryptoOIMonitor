@@ -329,6 +329,7 @@ class MonitorApplication:
                         self.store,
                         self.notifier,
                         backfill_loader=self.trade_kline_backfill_loader,
+                        decay_snapshot_loader=self.store.load_complete_snapshot_near,
                     )
                 except Exception as error:
                     LOGGER.exception("交易信号推送失败")

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from functools import cache
 import hashlib
 import json
 import logging
@@ -14,6 +15,7 @@ from .trading import (
     LONG,
     Candle,
     FIFTEEN_MINUTES_MILLISECONDS,
+    INITIAL_RISK_ATR,
     REQUIRED_CLOSED_CANDLES,
     TradeIndicators,
     TradeSetup,
@@ -22,6 +24,7 @@ from .trading import (
     evaluate_trade_setup,
     exit_reasons,
     stop_long_reasons,
+    take_profit_targets,
     trade_indicators,
     update_trailing_stop,
 )
@@ -36,6 +39,9 @@ RESUME_LONG = "resume_long"
 KLINE_ERROR = "kline_error"
 NO_ADD = "no_add"
 REENTRY_COOLDOWN = "reentry_cooldown"
+TAKE_PROFIT_UPDATE = "take_profit_update"
+PROTECTION_NOTIFICATION_ATR = 0.5
+MARKET_SNAPSHOT_TOLERANCE_SECONDS = 5 * 60
 TRADE_CONDITION_LIST_INTERVAL = timedelta(hours=1)
 LOGGER = logging.getLogger(__name__)
 KlineBackfillLoader = Callable[[str, list[Candle], int], list[Candle]]
@@ -58,6 +64,10 @@ class TradeSignalState:
     last_processed_candle_close_time: int | None = None
     binance_symbol: str | None = None
     position_id: str | None = None
+    last_notified_stop_loss: float | None = None
+    notified_tp_stage: int = 0
+    funding_decay_notified: bool = False
+    oi_decay_notified: bool = False
 
 
 @dataclass(frozen=True)
@@ -139,6 +149,11 @@ class TradeConditionScan:
     adjusted_aggregate_oi: float | None = None
     previous_adjusted_aggregate_oi: float | None = None
     funding_rate: float | None = None
+    entry_price: float | None = None
+    protection_price: float | None = None
+    unrealized_return: float | None = None
+    unrealized_r: float | None = None
+    next_take_profit_price: float | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -163,6 +178,11 @@ class TradeConditionScan:
             "adjusted_aggregate_oi": self.adjusted_aggregate_oi,
             "previous_adjusted_aggregate_oi": self.previous_adjusted_aggregate_oi,
             "funding_rate": self.funding_rate,
+            "entry_price": self.entry_price,
+            "protection_price": self.protection_price,
+            "unrealized_return": self.unrealized_return,
+            "unrealized_r": self.unrealized_r,
+            "next_take_profit_price": self.next_take_profit_price,
         }
 
 
@@ -250,6 +270,10 @@ class TradeSignalNotifier(Protocol):
         state: TradeSignalState,
         reasons: tuple[str, ...],
         cooldown_candles: int,
+    ) -> None: ...
+
+    def send_take_profit_update(
+        self, event: TradeSignalEvent, state: TradeSignalState
     ) -> None: ...
 
 
@@ -404,6 +428,7 @@ def dispatch_trade_signals(
     notifier: TradeSignalNotifier,
     *,
     backfill_loader: KlineBackfillLoader | None = None,
+    decay_snapshot_loader: Callable[[datetime, timedelta], dict[str, Any] | None] | None = None,
 ) -> TradeSignalDispatchResult:
     store.apply_pending_trade_signal_states()
     complete = snapshot["complete"] is True
@@ -412,6 +437,7 @@ def dispatch_trade_signals(
         symbol: _as_trade_signal_state(state)
         for symbol, state in store.list_trade_signal_states().items()
     }
+    position_states = dict(persisted_states)
     comparisons_by_symbol = {
         comparison["canonical_symbol"]: comparison
         for comparison in snapshot["comparisons"]
@@ -491,6 +517,20 @@ def dispatch_trade_signals(
     failures_by_symbol = {**state_failures_by_symbol, **failures_by_symbol}
     scan_by_symbol: dict[str, TradeConditionScan] = {}
     scan_order: list[str] = []
+    live_position_checks: dict[str, tuple[dict[str, Any], TradeIndicators, list[Candle]]] = {}
+
+    @cache
+    def load_decay_snapshot(close_time: int) -> dict[str, Any] | None:
+        if decay_snapshot_loader is None:
+            return None
+        try:
+            return decay_snapshot_loader(
+                datetime.fromtimestamp(close_time / 1000, timezone.utc),
+                timedelta(seconds=MARKET_SNAPSHOT_TOLERANCE_SECONDS),
+            )
+        except Exception:
+            LOGGER.exception("无法读取 %s 收盘对应的轧空衰减快照", close_time)
+            return None
 
     def set_scan(scan: TradeConditionScan) -> None:
         if scan.canonical_symbol not in scan_by_symbol:
@@ -505,6 +545,7 @@ def dispatch_trade_signals(
         )
         failures.append(failure)
         failures_by_symbol[canonical_symbol] = failure
+        live_position_checks.pop(canonical_symbol, None)
         LOGGER.exception("Trade signal action failed for %s", canonical_symbol)
         return failure
 
@@ -809,6 +850,8 @@ def dispatch_trade_signals(
                 except Exception as error:
                     record_candidate_failure(canonical_symbol, error)
                     continue
+            position_states[canonical_symbol] = state
+            live_position_checks[canonical_symbol] = (comparison, indicators, candles)
             if complete and (
                 ratio is None or comparison.get("total_oi_usd") is None
             ):
@@ -987,6 +1030,7 @@ def dispatch_trade_signals(
         set_scan(
             _state_condition_scan(comparison, indicators, CAN_LONG, ())
         )
+        live_position_checks.pop(canonical_symbol, None)
         try:
             next_state = TradeSignalState(
                 status=signal.side,
@@ -1025,6 +1069,7 @@ def dispatch_trade_signals(
         except Exception as error:
             record_candidate_failure(canonical_symbol, error)
             continue
+        position_states[canonical_symbol] = next_state
         if signal_event_type == RESUME_LONG:
             LOGGER.info(
                 "Resumed long signal for %s at closed candle %s",
@@ -1062,7 +1107,44 @@ def dispatch_trade_signals(
                 ),
             )
         )
-    scans = [_with_reference_oi(scan_by_symbol[symbol], reference_oi) for symbol in scan_order]
+    # Advisory deliveries run after all mandatory exits and state transitions.
+    for symbol, (comparison, indicators, candles) in tuple(live_position_checks.items()):
+        try:
+            update = _take_profit_update(
+                position_states[symbol], comparison, indicators, candles,
+                snapshot, load_decay_snapshot,
+            )
+            if update is None:
+                continue
+            event, notified_state = update
+            current_state = store.get_trade_signal_state(symbol)
+            if (
+                current_state is None or current_state.status not in {LONG, NO_ADD}
+                or _position_lifecycle_id(symbol, current_state)
+                != _position_lifecycle_id(symbol, notified_state)
+            ):
+                raise RuntimeError(f"Active position changed while preparing {TAKE_PROFIT_UPDATE} for {symbol}")
+            notified_state = replace(notified_state, status=current_state.status)
+            event_id = _trade_notification_event_id(TAKE_PROFIT_UPDATE, symbol, state=notified_state)
+            event_id += f":{indicators.candle_close_time}:{','.join(event.reasons)}"
+            if not _deliver_trade_notification_once(
+                store, event_id, symbol, notified_state,
+                lambda: notifier.send_take_profit_update(event, notified_state),
+            ):
+                continue
+            store.set_trade_signal_state(symbol, notified_state)
+            store.mark_trade_notification_state_applied(event_id)
+        except Exception as error:
+            record_candidate_failure(symbol, error)
+            continue
+        LOGGER.info("Delivered take-profit update for %s: %s", symbol, event.reasons)
+        dispatched.append(TAKE_PROFIT_UPDATE)
+        details.append(event)
+
+    scans = [
+        _with_position(_with_reference_oi(scan_by_symbol[symbol], reference_oi), position_states.get(symbol))
+        for symbol in scan_order
+    ]
     return TradeSignalDispatchResult(
         tuple(dispatched), tuple(failures), tuple(details), tuple(scans)
     )
@@ -1148,12 +1230,14 @@ def _replay_active_position(
             )
         history = candles[history_start : index + 1]
         candle = candles[index]
+        indicators = trade_indicators(history)
         next_highest_close, next_stop_loss = update_trailing_stop(
             replayed_state.entry_price,
             replayed_state.entry_atr,
             replayed_state.stop_loss,
             replayed_state.highest_close,
             candle.close,
+            current_atr=indicators.atr,
         )
         replayed_state = replace(
             replayed_state,
@@ -1161,7 +1245,6 @@ def _replay_active_position(
             highest_close=next_highest_close,
             last_processed_candle_close_time=candle.close_time,
         )
-        indicators = trade_indicators(history)
         reasons = exit_reasons(
             history,
             indicators,
@@ -1363,8 +1446,12 @@ def scan_trade_conditions(
                     error=failure.message,
                 )
             )
+    active_states.update(state_updates)
     return TradeConditionScanResult(
-        tuple(_with_reference_oi(scan, reference_oi) for scan in scans),
+        tuple(
+            _with_position(_with_reference_oi(scan, reference_oi), active_states.get(scan.canonical_symbol))
+            for scan in scans
+        ),
         tuple(failures), tuple(state_updates),
     )
 
@@ -1793,6 +1880,185 @@ def _with_reference_oi(
             else None
         ),
     )
+
+
+def _with_position(
+    scan: TradeConditionScan, state: TradeSignalState | None
+) -> TradeConditionScan:
+    if (
+        scan.status == EXIT_LONG
+        or state is None
+        or state.status not in {LONG, NO_ADD}
+        or state.entry_price is None
+        or state.entry_atr is None
+        or state.highest_close is None
+    ):
+        return scan
+    profit = None if scan.close is None else scan.close - state.entry_price
+    next_target = next(
+        (
+            target for target in take_profit_targets(state.entry_price, state.entry_atr)
+            if state.highest_close < target
+        ),
+        None,
+    )
+    return replace(
+        scan,
+        entry_price=state.entry_price,
+        protection_price=state.stop_loss,
+        unrealized_return=None if profit is None else profit / state.entry_price,
+        unrealized_r=None if profit is None else profit / (INITIAL_RISK_ATR * state.entry_atr),
+        next_take_profit_price=next_target,
+    )
+
+
+def _take_profit_update(
+    state: TradeSignalState,
+    comparison: dict[str, Any],
+    indicators: TradeIndicators,
+    candles: list[Candle],
+    snapshot: dict[str, Any],
+    load_decay_snapshot: Callable[[int], dict[str, Any] | None],
+) -> tuple[TradeSignalEvent, TradeSignalState] | None:
+    entry, entry_atr, protection = state.entry_price, state.entry_atr, state.stop_loss
+    if entry is None or entry_atr is None or protection is None or state.highest_close is None:
+        return None
+    symbol = comparison["canonical_symbol"]
+    first_target, second_target = take_profit_targets(entry, entry_atr)
+    stage = (
+        2 if state.highest_close >= second_target else
+        1 if state.highest_close >= first_target else 0
+    )
+    new_stage = max(stage, state.notified_tp_stage)
+    reasons: list[str] = []
+    last_notified = state.last_notified_stop_loss
+    if protection > entry and last_notified is None:
+        reasons.append("protection_activated")
+    elif (
+        new_stage == state.notified_tp_stage
+        and last_notified is not None
+        and protection >= last_notified + PROTECTION_NOTIFICATION_ATR * entry_atr
+    ):
+        reasons.append("protection_raised")
+
+    reasons.extend(f"tp{step}" for step in range(state.notified_tp_stage + 1, new_stage + 1))
+
+    if indicators.close >= entry + INITIAL_RISK_ATR * entry_atr:
+        reasons.extend(
+            _squeeze_decay_reasons(
+                symbol, state, indicators, candles,
+                snapshot, load_decay_snapshot,
+            )
+        )
+    if not reasons:
+        return None
+
+    notified_state = replace(
+        state,
+        last_notified_stop_loss=protection if protection > entry else last_notified,
+        notified_tp_stage=new_stage,
+        funding_decay_notified=state.funding_decay_notified or "funding_decay" in reasons,
+        oi_decay_notified=state.oi_decay_notified or "oi_decay" in reasons,
+    )
+    return (
+        TradeSignalEvent(
+            event_type=TAKE_PROFIT_UPDATE,
+            canonical_symbol=symbol,
+            candle_close_time=indicators.candle_close_time,
+            rsi=indicators.rsi,
+            close=indicators.close,
+            ema200=indicators.ema200,
+            oi_to_market_cap=comparison.get("oi_to_market_cap"),
+            entry_price=entry,
+            stop_loss=protection,
+            atr=indicators.atr,
+            reasons=tuple(reasons),
+            funding_rate=_comparison_funding_rate(comparison),
+        ),
+        notified_state,
+    )
+
+
+def _comparison_near_close(
+    snapshot: dict[str, Any] | None, symbol: str, close_time: int
+) -> dict[str, Any] | None:
+    if snapshot is None or snapshot["complete"] is not True or not snapshot.get("captured_at"):
+        return None
+    captured_at = datetime.fromisoformat(snapshot["captured_at"])
+    if abs(captured_at.timestamp() - close_time / 1000) > MARKET_SNAPSHOT_TOLERANCE_SECONDS:
+        return None
+    return next(
+        (row for row in snapshot["comparisons"] if row["canonical_symbol"] == symbol),
+        None,
+    )
+
+
+def _squeeze_decay_reasons(
+    symbol: str,
+    state: TradeSignalState,
+    indicators: TradeIndicators,
+    candles: list[Candle],
+    snapshot: dict[str, Any],
+    load_decay_snapshot: Callable[[int], dict[str, Any] | None],
+) -> tuple[str, ...]:
+    if state.funding_decay_notified and state.oi_decay_notified:
+        return ()
+    older_candle, previous_candle, current_candle = candles[-3:]
+    interval = FIFTEEN_MINUTES_MILLISECONDS
+    if current_candle.close_time - previous_candle.close_time != interval:
+        return ()
+    current = _comparison_near_close(snapshot, symbol, current_candle.close_time)
+    if current is None:
+        return ()
+    previous = _comparison_near_close(
+        load_decay_snapshot(previous_candle.close_time), symbol, previous_candle.close_time
+    )
+    if previous is None:
+        return ()
+
+    reasons = []
+    if not state.funding_decay_notified:
+        funding = _comparison_funding_rate(current)
+        previous_funding = _comparison_funding_rate(previous)
+        if funding is not None and previous_funding is not None and previous_funding < 0 < funding:
+            if state.binance_symbol is not None and all(
+                any(
+                    contract["venue"] == "Binance" and contract["symbol"] == state.binance_symbol
+                    for contract in row.get("contracts", [])
+                )
+                for row in (current, previous)
+            ):
+                reasons.append("funding_decay")
+
+    if (
+        not state.oi_decay_notified
+        and state.highest_close is not None
+        and previous_candle.close_time - older_candle.close_time == interval
+        and indicators.quote_volume >= 2 * indicators.average_quote_volume
+        and indicators.close >= state.highest_close - indicators.atr
+        and indicators.close <= indicators.previous_close + 0.25 * indicators.atr
+    ):
+        earlier = _comparison_near_close(
+            load_decay_snapshot(older_candle.close_time), symbol, older_candle.close_time
+        )
+        if earlier is not None:
+            rows = (earlier, previous, current)
+            coverage = [
+                {(contract["venue"], contract["symbol"]) for contract in row.get("contracts", [])}
+                for row in rows
+            ]
+            totals = [row.get("total_oi_usd") for row in rows]
+            if (
+                coverage[0] and coverage[0] == coverage[1] == coverage[2]
+                and all(total is not None and math.isfinite(total) and total > 0 for total in totals)
+            ):
+                old_oi, previous_oi, current_oi = (
+                    total / candle.close
+                    for total, candle in zip(totals, (older_candle, previous_candle, current_candle))
+                )
+                if old_oi > previous_oi > current_oi:
+                    reasons.append("oi_decay")
+    return tuple(reasons)
 
 
 def _funding_rate_entry_reasons(comparison: dict[str, Any]) -> tuple[str, ...]:

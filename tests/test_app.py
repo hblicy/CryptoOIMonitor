@@ -105,6 +105,62 @@ def new_application(binance_min_turnover_usd: float = 5_000_000) -> MonitorAppli
 
 
 class AppRefreshTests(unittest.TestCase):
+    def test_decay_loads_complete_snapshots_near_actual_binance_closes(self) -> None:
+        boundary = datetime(2026, 12, 2, 12, tzinfo=timezone.utc)
+        last_close = int(boundary.timestamp() * 1000) - 1
+        closes = [100] * 1001 + [103.9, 104.0, 104.1]
+        candles = [
+            Candle(
+                last_close - (len(closes) - 1 - index) * FIFTEEN_MINUTES_MILLISECONDS,
+                close + 1, close - 1, close, 220 if index == len(closes) - 1 else 100,
+            )
+            for index, close in enumerate(closes)
+        ]
+
+        def market_snapshot(captured, oi, funding):
+            return {
+                "captured_at": captured.isoformat(), "complete": True,
+                "comparisons": [{
+                    "canonical_symbol": "ETH", "total_oi_usd": oi,
+                    "oi_to_market_cap": 1.2, "funding_rate": funding,
+                    "contracts": [{"venue": "Binance", "symbol": "ETHUSDT"}],
+                }],
+            }
+
+        for offset in (timedelta(seconds=-40), timedelta(minutes=4)):
+            with self.subTest(offset=offset), tempfile.TemporaryDirectory() as directory:
+                application = new_application()
+                application._lock = threading.Lock()
+                application.coordinator = FakeCoordinator(
+                    market_snapshot(boundary + offset, 100, 0.0001)
+                )
+                application.store = SnapshotStore(Path(directory) / "monitor.db")
+                application.trade_kline_loader = lambda _: candles
+                client = Mock()
+                client.post_json.return_value = {"errcode": 0}
+                application.notifier = WeComNotifier("https://wecom.example/webhook", client)
+                for minutes, oi in ((15, 110), (30, 120)):
+                    anchor = boundary - timedelta(minutes=minutes)
+                    application.store.save_snapshot(market_snapshot(anchor, oi, -0.0001))
+                    application.store.save_snapshot(
+                        market_snapshot(anchor + timedelta(minutes=5, seconds=30), 50, 0.0001)
+                    )
+                application.store.set_trade_signal_state(
+                    "ETH", TradeSignalState(
+                        status=LONG, entry_price=100, entry_atr=2, stop_loss=96,
+                        highest_close=104, last_processed_candle_close_time=candles[-2].close_time,
+                        binance_symbol="ETHUSDT",
+                    ),
+                )
+
+                notification = application.refresh()["notification"]
+                self.assertEqual(notification["trade_signal_events"], ["take_profit_update"])
+                self.assertEqual(
+                    notification["trade_signal_details"][0]["reasons"],
+                    ["funding_decay", "oi_decay"],
+                )
+                self.assertEqual(client.post_json.call_count, 1)
+
     def test_keeps_boundary_cooldown_when_binance_can_be_one_bar_behind(self):
         application = new_application()
         application.coordinator = FakeCoordinator()
@@ -318,6 +374,7 @@ class AppRefreshTests(unittest.TestCase):
             application.store,
             application.notifier,
             backfill_loader=None,
+            decay_snapshot_loader=application.store.load_complete_snapshot_near,
         )
         self.assertEqual(
             application.store.reference_request,
@@ -428,7 +485,7 @@ class AppRefreshTests(unittest.TestCase):
             binance_symbol="DOGEUSDT",
         )
 
-        def fail_after_state_change(*_args, backfill_loader=None) -> None:
+        def fail_after_state_change(*_args, backfill_loader=None, decay_snapshot_loader=None) -> None:
             application.store.trade_states = {
                 "PEPE": TradeSignalState(status=REENTRY_COOLDOWN),
                 "DOGE": doge_state,

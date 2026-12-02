@@ -23,6 +23,10 @@ EXIT_EMA_ATR_BUFFER = 0.5
 TRAILING_ACTIVATION_ATR = 3
 TRAILING_PROFIT_FLOOR_ATR = 1
 TRAILING_DISTANCE_ATR = 2
+INITIAL_RISK_ATR = 2
+SECOND_TAKE_PROFIT_ATR = 6
+TAIL_TRAILING_DISTANCE_ATR = 1.5
+TAKE_PROFIT_FRACTION = 0.35
 COOLDOWN_BASELINE_CANDLES = 96
 LONG = "long"
 BINANCE_KLINES_URL = "https://fapi.binance.com/fapi/v1/klines"
@@ -201,7 +205,7 @@ def evaluate_trade_setup(candles: list[Candle]) -> TradeSetup | None:
         LONG,
         indicators.candle_close_time,
         indicators.close,
-        indicators.close - 2 * indicators.atr,
+        indicators.close - INITIAL_RISK_ATR * indicators.atr,
         indicators.rsi,
         indicators.previous_rsi,
         indicators.previous_close,
@@ -291,16 +295,31 @@ def update_trailing_stop(
     stop_loss: float,
     highest_close: float,
     close: float,
+    *,
+    current_atr: float | None = None,
 ) -> tuple[float, float]:
     if entry_atr <= 0:
         raise ValueError("Entry ATR must be positive")
     next_highest_close = max(highest_close, close)
-    if next_highest_close < entry_price + TRAILING_ACTIVATION_ATR * entry_atr:
+    first_target, second_target = take_profit_targets(entry_price, entry_atr)
+    if next_highest_close < first_target:
         return next_highest_close, stop_loss
+    trailing_distance = TRAILING_DISTANCE_ATR * entry_atr
+    if close > highest_close and close >= second_target:
+        trailing_distance = TAIL_TRAILING_DISTANCE_ATR * entry_atr
+        if current_atr is not None and current_atr > 0:
+            trailing_distance = min(trailing_distance, TAIL_TRAILING_DISTANCE_ATR * current_atr)
     return next_highest_close, max(
         stop_loss,
         entry_price + TRAILING_PROFIT_FLOOR_ATR * entry_atr,
-        next_highest_close - TRAILING_DISTANCE_ATR * entry_atr,
+        next_highest_close - trailing_distance,
+    )
+
+
+def take_profit_targets(entry_price: float, entry_atr: float) -> tuple[float, float]:
+    return (
+        entry_price + TRAILING_ACTIVATION_ATR * entry_atr,
+        entry_price + SECOND_TAKE_PROFIT_ATR * entry_atr,
     )
 
 
