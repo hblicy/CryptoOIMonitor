@@ -2,7 +2,7 @@ import unittest
 
 from crypto_oi_monitor.alerts import ENTERED_HIGH_RISK, RECOVERED
 from crypto_oi_monitor.notifier import WeComNotifier
-from crypto_oi_monitor.trade_dispatch import TradeSignalState
+from crypto_oi_monitor.trade_dispatch import TradeSignalEvent, TradeSignalState
 from crypto_oi_monitor.trading import LONG, TradeIndicators, TradeSetup
 
 
@@ -156,11 +156,14 @@ class WeComNotifierTests(unittest.TestCase):
         self.assertIn("币种：PEPE｜15m（已收盘）", content)
         self.assertIn("参考入场：246.00000000", content)
         self.assertIn("止损：240.00000000", content)
+        self.assertIn("TP1 255.00000000", content)
+        self.assertIn("TP2 264.00000000", content)
+        self.assertIn("各参考初始仓位的 35%", content)
         self.assertIn("资金费率：-0.012345%｜OI / 市值：120.00%", content)
         self.assertIn("亏损不补仓", content)
         self.assertIn("触及止损或收到退出信号时退出", content)
         self.assertIn("杠杆参考：2-3倍", content)
-        self.assertEqual(len(content.splitlines()), 7)
+        self.assertEqual(len(content.splitlines()), 8)
         self.assertNotIn("做多条件", content)
         self.assertNotIn("RSI", content)
         self.assertNotIn("EMA200", content)
@@ -207,7 +210,23 @@ class WeComNotifierTests(unittest.TestCase):
         self.assertIn("资金费率：-0.012345%", content)
         self.assertIn("仅限平仓后重新开仓", content)
         self.assertIn("亏损不补仓", content)
-        self.assertEqual(len(content.splitlines()), 8)
+        self.assertEqual(len(content.splitlines()), 9)
+
+    def test_sends_grouped_take_profit_update_with_reference_prices(self) -> None:
+        client = RecordingClient()
+        notifier = WeComNotifier("https://wecom.example/webhook", client)
+        notifier.send_take_profit_update(
+            TradeSignalEvent(
+                "take_profit_update", "PEPE", 1_000, 60, 106, 100, 1.2,
+                reasons=("protection_activated", "tp1", "funding_decay"),
+            ),
+            TradeSignalState("long", entry_price=100, stop_loss=102, entry_atr=2, highest_close=106),
+        )
+        self.assertEqual(len(client.sent), 1)
+        content = client.sent[0][1]["text"]["content"]
+        self.assertIn("当前保护价：102.00000000（+0.50R）", content)
+        self.assertIn("收盘曾达到 TP1 106.00000000", content)
+        self.assertIn("资金费率由负转正", content)
 
     def test_sends_must_exit_message_with_stop_and_cooldown(self) -> None:
         client = RecordingClient()
@@ -233,7 +252,7 @@ class WeComNotifierTests(unittest.TestCase):
         self.assertIn("等待 6 根 15m K 线", content)
         self.assertIn("并重新满足做多条件", content)
         self.assertEqual(len(content.splitlines()), 6)
-        self.assertNotIn("参考入场", content)
+        self.assertIn("相对参考入场：-3.00%", content)
         self.assertNotIn("EMA200：", content)
         self.assertNotIn("OI / 市值", content)
 

@@ -16,6 +16,24 @@ const missingDataScan = {
 };
 
 describe("TradeConditionPanel", () => {
+  it("keeps an active position visible outside the screener and shows its latest protection", () => {
+    const html = renderToStaticMarkup(
+      <TradeConditionPanel complete={true} scans={[
+        { ...missingDataScan, entry_price: 100, protection_price: 102,
+          unrealized_return: 0.06, unrealized_r: 1.5, next_take_profit_price: 112 },
+        { ...missingDataScan, canonical_symbol: "TAIL", status: "can_long",
+          entry_price: 100, protection_price: 110, unrealized_return: 0.13,
+          unrealized_r: 3.25, next_take_profit_price: null },
+      ]} />,
+    );
+    expect(html).toContain("BANK");
+    expect(html).toContain("<dt>参考入场</dt><dd>100</dd>");
+    expect(html).toContain("<dt>参考浮盈</dt><dd>+6.00% / +1.50R</dd>");
+    expect(html).toContain('<dt>当前保护价</dt><dd title="102">102</dd>');
+    expect(html).toContain("<dt>下一止盈目标</dt><dd>112</dd>");
+    expect(html).toContain("尾仓跟踪");
+  });
+
   it("shows the latest funding rate and explains rejected entries", () => {
     const html = renderToStaticMarkup(
       <TradeConditionPanel complete={true} scans={[

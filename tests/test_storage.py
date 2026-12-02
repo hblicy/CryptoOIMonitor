@@ -214,6 +214,23 @@ class SnapshotStoreTests(unittest.TestCase):
 
             self.assertEqual(reopened.get_trade_signal_state("ETH"), target)
 
+    def test_recovers_take_profit_stage_and_notification_price_after_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database_path = Path(directory) / "monitor.db"
+            store = SnapshotStore(database_path)
+            target = TradeSignalState(
+                status="no_add", entry_price=100, stop_loss=108,
+                entry_atr=2, highest_close=112, position_id="ETH:123",
+                last_notified_stop_loss=108, notified_tp_stage=2,
+                funding_decay_notified=True, oi_decay_notified=True,
+            )
+            event_id = "trade:take_profit_update:ETH:ETH:123:456:tp2"
+            store.mark_trade_notification_delivered(event_id, "ETH", target)
+
+            reopened = SnapshotStore(database_path)
+            self.assertTrue(reopened.notification_was_delivered(event_id))
+            self.assertEqual(reopened.get_trade_signal_state("ETH"), target)
+
     def test_does_not_reapply_a_finalized_trade_state_transition(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             database_path = Path(directory) / "monitor.db"

@@ -344,6 +344,7 @@ export function TradeConditionPanel({ scans, complete, comparisons = [], unmappe
   const visibleScans = scans.filter((scan) => !(
     complete === true
     && scan.status === "stop_long"
+    && scan.entry_price == null
     && scan.reasons?.length === 1
     && scan.reasons[0] === "data_source_incomplete"
     && !currentSymbols.has(scan.canonical_symbol)
@@ -387,12 +388,19 @@ function TradeConditionGroup({ title, status, scans }) {
 
 function TradeConditionCard({ scan }) {
   const reasons = tradeConditionReasons(scan.reasons);
+  const trackingPosition = scan.entry_price != null;
   return (
     <article className={`trade-signal-card trade-signal-${scan.status}`}>
       <header>
         <strong>{scan.canonical_symbol}</strong>
         <time>{scan.candle_close_time ? formatShanghaiTime(new Date(scan.candle_close_time).toISOString()) : "—"}</time>
       </header>
+      {trackingPosition && <dl aria-label="移动止盈">
+        <div><dt>参考入场</dt><dd>{formatTradePrice(scan.entry_price)}</dd></div>
+        <div><dt>参考浮盈</dt><dd>{formatReferenceReturn(scan.unrealized_return, scan.unrealized_r)}</dd></div>
+        <div><dt>当前保护价</dt><dd title={formatTradePrice(scan.protection_price)}>{formatTradePrice(scan.protection_price)}</dd></div>
+        <div><dt>下一止盈目标</dt><dd>{scan.next_take_profit_price == null ? "尾仓跟踪" : formatTradePrice(scan.next_take_profit_price)}</dd></div>
+      </dl>}
       {scan.status === "kline_error"
         ? <>
           <p className="trade-condition-error">{scan.error}</p>
@@ -407,7 +415,9 @@ function TradeConditionCard({ scan }) {
             <div><dt>OI / 市值</dt><dd>{formatRatio(scan.oi_to_market_cap)}</dd></div>
             <div><dt>资金费率</dt><dd>{formatFundingRate(scan.funding_rate)}</dd></div>
           </dl>
-          {scan.status === "can_long"
+          {scan.status === "can_long" && trackingPosition
+            ? <p className="trade-signal-note">已有做多信号，保护价按 15m 收盘更新。</p>
+            : scan.status === "can_long"
             ? <p className="trade-signal-note">
               满足最近3根内上穿 EMA200、当前仍在其上方、EMA200 向上、RSI 回升、价格校正 OI 增长、成交额突破均量及 Binance 最新资金费率小于 0 的条件；
               聚合 OI {formatUsd(scan.previous_aggregate_oi_usd)} → {formatUsd(scan.aggregate_oi_usd)}；
@@ -419,6 +429,12 @@ function TradeConditionCard({ scan }) {
         </>}
     </article>
   );
+}
+
+function formatReferenceReturn(value, riskMultiple) {
+  if (value == null || riskMultiple == null) return "—";
+  const signed = (number) => `${number >= 0 ? "+" : ""}${number.toFixed(2)}`;
+  return `${signed(value * 100)}% / ${signed(riskMultiple)}R`;
 }
 
 function formatFundingRate(value) {
